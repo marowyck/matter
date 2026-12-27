@@ -41,6 +41,8 @@ jobs:
           cache: pnpm
       - run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: cargo fmt --all --check
@@ -48,3 +50,10 @@ jobs:
       - run: cargo test -p matter-core
       - run: pnpm tauri build --debug --no-bundle
       - run: node e2e/milestone.mjs
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: captures
+          path: e2e/.out
+          include-hidden-files: true
+          if-no-files-found: ignore
