@@ -1,0 +1,3 @@
+# Keeps memory use reasonable on 16 GB machines.
+[build]
+jobs = 4
