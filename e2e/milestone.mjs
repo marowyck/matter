@@ -1,122 +1,158 @@
-// Drives the real desktop window through the first milestone.
-// Build first with: pnpm tauri build --debug --no-bundle
+// The whole path on the real application, with real files in a temporary folder.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { chromium } from "playwright-core";
+import { Desktop, step } from "./app.mjs";
 
-const exe = path.resolve(process.argv[2] ?? "target/debug/matter.exe");
-const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "matter-e2e-")));
-const files = path.join(base, "files");
-const out = path.resolve("e2e/.out");
-fs.mkdirSync(out, { recursive: true });
-fs.mkdirSync(path.join(files, "research"), { recursive: true });
-fs.writeFileSync(path.join(files, "research", "postgres-notes.md"), "# Notes");
-fs.writeFileSync(path.join(files, "budget.csv"), "a,b\n1,2");
-fs.writeFileSync(path.join(files, "tool.bat"), "echo should never run > ran.txt");
-
-const port = 9333;
-let app, browser;
-
-async function launch() {
-  app = spawn(exe, [], {
-    env: {
-      ...process.env,
-      MATTER_DATA_DIR: path.join(base, "data"),
-      MATTER_TEST_PICK: files,
-      WEBVIEW2_USER_DATA_FOLDER: path.join(base, "webview"),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
-    },
-    stdio: "inherit",
-  });
-  for (let i = 0; ; i++) {
-    try {
-      browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-      const page = browser.contexts()[0]?.pages()[0];
-      if (page) {
-        page.setDefaultTimeout(10_000);
-        page.on("console", (m) => m.type() === "error" && console.log("page error:", m.text()));
-        await page.getByText("Matter", { exact: true }).waitFor();
-        return page;
-      }
-    } catch (e) {
-      if (i > 40) throw e;
-    }
-    await new Promise((r) => setTimeout(r, 250));
-  }
-}
-
-async function quit() {
-  await browser?.close();
-  if (app && app.exitCode === null) {
-    const gone = once(app, "exit");
-    app.kill();
-    await gone;
-  }
-}
-
-const step = (s) => console.log("ok  ", s);
+const d = new Desktop(9342);
+d.write("research/postgres-notes.md", "# Notes\n\nPostgreSQL pooling and vacuum. The numbers are in [the budget](../budget.csv).\n");
+d.write("research/pool-tuning.md", "# Tuning\n\nPooling in PostgreSQL: vacuum, checkpoint and pooling limits explained with vacuum timings.\n");
+d.write("budget.csv", "item,cost\nserver,10\n");
+d.write("copy/budget.csv", "item,cost\nserver,10\n");
+d.write("tool.bat", "@echo off\r\necho x> ran.txt\r\n");
+d.write("broken.pdf", "%PDF-1.4 this is not really a document");
+const count = () => p.getByRole("option").count();
+let p;
 try {
-  let page = await launch();
-  const row = (name) => page.getByRole("option").filter({ hasText: name });
-  await page.getByText("Add a folder to begin").waitFor();
+  p = await d.launch();
+  const row = (name) => p.locator(".objects").getByRole("option").filter({ hasText: name });
+  let inspector = p.getByRole("complementary", { name: "Inspector" });
+  let search = p.getByRole("textbox", { name: "Search", exact: true });
+  await p.getByText("Choose a folder to explore").waitFor();
   step("starts empty, with no invented data");
 
-  await page.getByRole("button", { name: "Add folder" }).click();
+  await p.getByRole("button", { name: "Add folder" }).click();
+  await p.getByText("Up to date").waitFor({ timeout: 40_000 });
+  await d.go("Search");
   await row("postgres-notes.md").waitFor();
-  assert.equal(await page.getByRole("option").count(), 3);
+  assert.equal(await count(), 6);
   step("indexes a real folder");
 
-  await row("budget.csv").click();
-  const inspector = page.getByLabel("Inspector");
-  await inspector.getByText("text/csv").waitFor();
-  await inspector.getByText(/^[0-9a-f]{64}$/).waitFor();
-  step("inspects metadata and hash");
+  await search.fill("content:checkpoint");
+  await row("postgres-notes.md").waitFor({ state: "detached" });
+  await row("pool-tuning.md").waitFor();
+  step("searches inside files");
 
+  await search.fill("name:notes");
+  await row("pool-tuning.md").waitFor({ state: "detached" });
+  await row("postgres-notes.md").click();
+  await inspector.locator("small", { hasText: "Links to budget.csv" }).waitFor();
+  await inspector.getByText(/^[0-9a-f]{64}$/).waitFor();
+  step("explains a connection and shows the hash");
+
+  const why = inspector.getByRole("button", { name: "Why budget.csv is connected" });
+  await why.first().click();
+  await inspector.getByRole("button", { name: "Reject" }).click();
+  await inspector.locator("small", { hasText: "Links to budget.csv" }).waitFor({ state: "detached" });
+  step("a rejected connection leaves");
+
+  await inspector.getByRole("combobox", { name: "Add a tag" }).fill("reading");
+  await p.keyboard.press("Enter");
+  await inspector.getByRole("button", { name: "Remove tag reading" }).waitFor();
+  await search.fill("tag:reading");
+  await row("postgres-notes.md").waitFor();
+  step("tags a file and finds it by tag");
+
+  await d.go("Spaces");
+  await p.getByRole("button", { name: "New space" }).click();
+  await p.getByLabel("Name", { exact: true }).fill("Database");
+  await p.getByRole("button", { name: "Create" }).click();
+  await p.getByText("This space is empty").waitFor();
+  await d.go("Search");
+  await search.fill("pool-tuning");
+  await row("pool-tuning.md").waitFor();
+  const from = await row("pool-tuning.md").boundingBox();
+  await p.mouse.move(from.x + 60, from.y + 15);
+  await p.mouse.down();
+  await p.mouse.move(from.x + 90, from.y + 40, { steps: 4 });
+  const target = p.locator(".dock > div").filter({ hasText: "Database" });
+  await target.waitFor();
+  const to = await target.boundingBox();
+  await p.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 6 });
+  await p.mouse.move(to.x + to.width / 2 + 3, to.y + to.height / 2);
+  await p.locator('.dock [data-over="true"]').waitFor();
+  await p.mouse.up();
+  await p.getByText("Added to Database").waitFor();
+  await d.go("Spaces");
+  await p.getByRole("button", { name: /^Database/ }).click();
+  await row("pool-tuning.md").waitFor();
+  assert.ok(fs.existsSync(path.join(d.files, "research/pool-tuning.md")));
+  step("drags a file into a space, leaving it in its folder");
+
+  await d.go("Collections");
+  await p.getByRole("button", { name: "New collection" }).first().click();
+  await p.getByLabel("Name", { exact: true }).fill("Sheets");
+  await p.getByLabel("Value").fill("csv");
+  await p.getByText("2 files match now").waitFor();
+  await p.getByRole("button", { name: "Create", exact: true }).click();
+  await row("budget.csv").first().waitFor();
+  assert.equal(await row("budget.csv").count(), 2);
+  step("a smart collection fills itself");
+
+  await d.go("Search");
+  await search.fill("tool");
   await row("tool.bat").dblclick();
-  await page.getByRole("dialog").getByText("Run tool.bat?").waitFor();
-  await page.screenshot({ path: path.join(out, "confirm.png") });
-  await page.getByRole("button", { name: "Cancel" }).click();
-  assert.ok(!fs.existsSync(path.join(files, "ran.txt")));
+  await p.getByRole("dialog").getByText("Run tool.bat?").waitFor();
+  await p.getByRole("button", { name: "Cancel" }).click();
+  assert.ok(!fs.existsSync(path.join(d.files, "ran.txt")));
   step("asks before running a program");
 
-  await page.getByLabel("Search files").fill("postgres");
-  await row("budget.csv").waitFor({ state: "detached" });
-  assert.equal(await page.getByRole("option").count(), 1);
-  step("searches");
-  await page.screenshot({ path: path.join(out, "main.png") });
+  await d.go("Indexing");
+  await p.locator(".failure").filter({ hasText: "broken.pdf" }).waitFor();
+  await d.shot("20-problems");
+  step("reports a broken PDF and keeps going");
 
-  await quit();
-  page = await launch();
-  await row("postgres-notes.md").waitFor();
-  step("keeps the index after a restart");
+  await d.go("Settings");
+  await p.getByRole("button", { name: "Back up now" }).click();
+  await p.getByRole("button", { name: "Restore" }).first().waitFor();
+  await d.go("Search");
+  await search.fill("postgres-notes");
+  await row("postgres-notes.md").click();
+  await inspector.getByRole("button", { name: "Remove tag reading" }).click();
+  await inspector.getByRole("button", { name: "Remove tag reading" }).waitFor({ state: "detached" });
+  await d.go("Settings");
+  await p.getByRole("button", { name: "Restore" }).first().click();
+  await p.getByRole("dialog").getByRole("button", { name: "Restore" }).click();
+  await inspector.getByRole("button", { name: "Remove tag reading" }).waitFor();
+  step("restores a backup");
 
-  await row("budget.csv").click();
-  fs.writeFileSync(path.join(files, "budget.csv"), "x".repeat(2048));
-  await page.getByLabel("Inspector").getByText("2.0 KB").waitFor();
+  await d.quit();
+  p = await d.launch();
+  inspector = p.getByRole("complementary", { name: "Inspector" });
+  search = p.getByRole("textbox", { name: "Search", exact: true });
+  await d.go("Spaces");
+  await p.getByRole("button", { name: /^Database/ }).click();
+  await row("pool-tuning.md").waitFor();
+  await d.go("Search");
+  await search.fill("name:notes");
+  await row("postgres-notes.md").click();
+  await inspector.getByRole("button", { name: "Remove tag reading" }).waitFor();
+  assert.equal(await inspector.locator("small", { hasText: "Links to budget.csv" }).count(), 0);
+  step("keeps spaces, tags and the rejection after a restart");
+
+  await search.fill("budget");
+  await row("budget.csv").first().click();
+  fs.writeFileSync(path.join(d.files, "budget.csv"), "x".repeat(2048));
+  await row("2.0 KB").waitFor();
   step("follows a modification");
-  fs.renameSync(path.join(files, "budget.csv"), path.join(files, "budget-2027.csv"));
+  fs.renameSync(path.join(d.files, "budget.csv"), path.join(d.files, "budget-2027.csv"));
   await row("budget-2027.csv").waitFor();
   step("follows a rename");
-  fs.rmSync(path.join(files, "budget-2027.csv"));
+  fs.rmSync(path.join(d.files, "budget-2027.csv"));
   await row("budget-2027.csv").waitFor({ state: "detached" });
   step("follows a deletion");
 
-  await page.getByRole("button", { name: "Remove", exact: true }).click();
-  await page.getByRole("button", { name: "Remove folder" }).click();
-  await page.getByText("Add a folder to begin").waitFor();
-  assert.ok(fs.existsSync(path.join(files, "research", "postgres-notes.md")));
+  await d.go("Indexing");
+  await p.getByRole("button", { name: /^Remove C:/ }).click();
+  await p.getByRole("button", { name: "Remove folder" }).click();
+  await p.getByText("No folders yet").waitFor();
+  assert.ok(fs.existsSync(path.join(d.files, "research", "postgres-notes.md")));
   step("forgets a folder without touching its files");
+  assert.deepEqual(d.errors, []);
+} catch (e) {
+  await d.shot("milestone-failure").catch(() => {});
+  console.log("page errors:", d.errors);
+  throw e;
 } finally {
-  await quit();
-  // WebView2 helpers outlive the window for a few seconds and hold their profile.
-  await new Promise((r) => setTimeout(r, 3000));
-  try {
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
-  } catch (e) {
-    console.log("left behind:", base, e.code);
-  }
+  await d.dispose();
 }
