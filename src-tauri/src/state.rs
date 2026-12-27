@@ -3,7 +3,7 @@
 use matter_core::{backup, sample, Engine, EngineEvent, Error, Result};
 use std::{
     path::PathBuf,
-    sync::{PoisonError, RwLock},
+    sync::{Mutex, PoisonError, RwLock},
 };
 use tauri::{AppHandle, Emitter};
 
@@ -11,22 +11,41 @@ struct Open {
     /// Empty only while databases are being swapped, or if reopening failed.
     engine: Option<Engine>,
     sample: bool,
-    notice: Option<String>,
 }
 
 pub struct Session {
     app: AppHandle,
     dir: PathBuf,
     open: RwLock<Open>,
+    notice: Mutex<Option<String>>,
 }
 
 impl Session {
     pub fn start(app: AppHandle, dir: PathBuf) -> Result<Self> {
         let notice = backup::recover(&dir.join("matter.db"))?;
-        let s = Self { app, dir, open: RwLock::new(Open { engine: None, sample: false, notice }) };
+        let s = Self { app, dir, open: RwLock::new(Open { engine: None, sample: false }), notice: Mutex::new(notice) };
         let engine = s.engine(false)?;
         s.open.write().unwrap_or_else(PoisonError::into_inner).engine = Some(engine);
         Ok(s)
+    }
+
+    /// Checks and backs up the user's own index once a day, for as long as Matter runs.
+    pub fn keep_backups(&self) {
+        // The first screen comes before maintenance.
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        loop {
+            match backup::daily(&self.db_path(false)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let text = "The database is damaged. Close and open Matter to restore the latest backup.";
+                    *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.into());
+                    let _ = self.app.emit("engine:notice", ());
+                    return;
+                }
+                Err(e) => eprintln!("matter: daily backup: {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
     }
 
     fn db_path(&self, sample: bool) -> PathBuf {
@@ -56,7 +75,7 @@ impl Session {
 
     /// The message about a recovery, shown once.
     pub fn take_notice(&self) -> Option<String> {
-        self.open.write().unwrap_or_else(PoisonError::into_inner).notice.take()
+        self.notice.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     pub fn use_sample(&self, on: bool) -> Result<()> {

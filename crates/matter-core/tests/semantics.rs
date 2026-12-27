@@ -270,7 +270,7 @@ fn backup_restore_and_recovery() {
     let (lab, e) = sample_lab();
     let a = id(&e, "outline.md");
     e.db().write(|c| tags::add(c, a, "kept")).unwrap();
-    let b = backup::create(e.db()).unwrap();
+    let b = backup::create(&lab.db).unwrap();
     e.db().write(|c| tags::add(c, a, "later")).unwrap();
     drop(e);
     assert!(backup::restore(&lab.db, "../m.db").is_err());
@@ -289,4 +289,20 @@ fn backup_restore_and_recovery() {
     }
     assert!(backup::recover(&lab.db).unwrap().unwrap().contains("restored the latest backup"));
     assert_eq!(tags_now(&lab.db), ["kept"]);
+
+    // Damage in the middle of the file goes unnoticed at start. The daily check finds it,
+    // does not copy it over the good backups, and the next start repairs it.
+    let backups = lab.db.with_file_name("m-backups");
+    let old = backups.join("matter-1000.db");
+    fs::rename(backups.join(&b.name), &old).unwrap();
+    let mut bytes = fs::read(&lab.db).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle..middle + 40_000].fill(7);
+    fs::write(&lab.db, bytes).unwrap();
+    assert!(!backup::daily(&lab.db).unwrap());
+    assert_eq!(backup::list(&lab.db).len(), 1);
+    assert!(backup::recover(&lab.db).unwrap().is_some());
+    assert_eq!(backup::recover(&lab.db).unwrap(), None);
+    assert!(backup::daily(&lab.db).unwrap());
+    assert_eq!(backup::list(&lab.db).len(), 2);
 }

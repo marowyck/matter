@@ -1,6 +1,6 @@
 //! Backups of Matter's own database, and recovery when it is damaged.
 
-use crate::{db, now_ms, Error, Result};
+use crate::{now_ms, Error, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -36,19 +36,18 @@ pub fn list(db_path: &Path) -> Vec<Backup> {
     v
 }
 
-/// Writes a compact, consistent copy while the database stays in use.
-pub fn create(db: &db::Db) -> Result<Backup> {
-    let d = dir(db.path());
+/// Writes a compact, consistent copy while the database stays in use. It has its
+/// own connection, so nothing else waits for it.
+pub fn create(db_path: &Path) -> Result<Backup> {
+    let d = dir(db_path);
     std::fs::create_dir_all(&d).map_err(|e| Error::io(&d, e))?;
     let at = now_ms();
     let name = format!("matter-{at}.db");
     let (tmp, file) = (d.join(format!("{name}.tmp")), d.join(&name));
-    db.read(|c| {
-        c.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
-        Ok(())
-    })?;
+    Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        .execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
     std::fs::rename(&tmp, &file).map_err(|e| Error::io(&file, e))?;
-    for old in list(db.path()).into_iter().skip(KEEP) {
+    for old in list(db_path).into_iter().skip(KEEP) {
         let _ = std::fs::remove_file(d.join(old.name));
     }
     let bytes = std::fs::metadata(&file).map_err(|e| Error::io(&file, e))?.len();
@@ -59,7 +58,37 @@ pub fn due(db_path: &Path) -> bool {
     list(db_path).first().is_none_or(|b| now_ms() - b.at > DAY_MS)
 }
 
-/// Whether the file is a sound Matter database.
+/// Checks the whole database and then backs it up when a day has passed. This can
+/// take many seconds on a large index, so it never runs while someone waits.
+/// Returns false when the database is damaged; the next start then restores it.
+pub fn daily(db_path: &Path) -> Result<bool> {
+    if !due(db_path) {
+        return Ok(true);
+    }
+    if !healthy(db_path) {
+        let mark = damage_mark(db_path);
+        std::fs::write(&mark, "").map_err(|e| Error::io(&mark, e))?;
+        return Ok(false);
+    }
+    create(db_path).map(|_| true)
+}
+
+fn damage_mark(db_path: &Path) -> PathBuf {
+    db_path.with_extension("damaged")
+}
+
+/// Whether the file opens as a Matter database, without reading all of it.
+fn opens(path: &Path) -> bool {
+    let check = || -> rusqlite::Result<bool> {
+        let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        c.query_row("SELECT count(*) FROM objects", [], |_| Ok(()))?;
+        Ok(v > 0)
+    };
+    check().unwrap_or(false)
+}
+
+/// Whether every page of a Matter database is sound.
 pub fn healthy(path: &Path) -> bool {
     let check = || -> rusqlite::Result<bool> {
         let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -108,10 +137,12 @@ pub fn restore(db_path: &Path, name: &str) -> Result<()> {
 
 /// Makes sure there is a usable database, and says what was done if there was not.
 pub fn recover(db_path: &Path) -> Result<Option<String>> {
-    if !db_path.exists() || healthy(db_path) {
+    let mark = damage_mark(db_path);
+    if !db_path.exists() || (!mark.exists() && opens(db_path)) {
         return Ok(None);
     }
     set_aside(db_path, "damaged")?;
+    let _ = std::fs::remove_file(mark);
     for b in list(db_path) {
         if restore(db_path, &b.name).is_ok() {
             return Ok(Some(

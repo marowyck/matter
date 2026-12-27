@@ -159,7 +159,9 @@ pub fn list_backups(s: S) -> Reply<Vec<Backup>> {
 
 #[tauri::command(async)]
 pub fn create_backup(s: S) -> Reply<Backup> {
-    s.with(|e| backup::create(e.db())).map_err(text)
+    // The path is taken first, so other commands do not wait for the copy.
+    let path = s.with(|e| Ok(e.db().path().to_path_buf())).map_err(text)?;
+    backup::create(&path).map_err(text)
 }
 
 #[tauri::command(async)]

@@ -313,5 +313,6 @@ export const api = {
   reveal: (id: number) => invoke<void>("reveal_object", { id }),
   image: (id: number) => invoke<ArrayBuffer>("image_preview", { id }),
   onStatus: (f: (s: Status) => void) => listen<Status>("engine:status", (e) => f(e.payload)),
+  onNotice: (f: () => void) => listen("engine:notice", () => f()),
   onChanged: (f: () => void) => listen("engine:changed", () => f()),
 };

@@ -3,7 +3,7 @@
 mod commands;
 mod state;
 
-use matter_core::{backup, extract};
+use matter_core::extract;
 use state::Session;
 use std::path::PathBuf;
 use tauri::Manager;
@@ -34,15 +34,7 @@ fn main() {
             };
             app.manage(Session::start(app.handle().clone(), dir)?);
             let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                let daily = |e: &matter_core::Engine| match backup::due(e.db().path()) {
-                    true => backup::create(e.db()).map(drop),
-                    false => Ok(()),
-                };
-                if let Err(e) = handle.state::<Session>().with(daily) {
-                    eprintln!("matter: daily backup: {e}");
-                }
-            });
+            std::thread::spawn(move || handle.state::<Session>().keep_backups());
             Ok(())
         })
         .invoke_handler(commands::handler())

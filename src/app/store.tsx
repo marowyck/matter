@@ -85,7 +85,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const subs = [api.onStatus(setStatus), api.onChanged(refresh)];
+    const subs = [api.onStatus(setStatus), api.onChanged(refresh), api.onNotice(() => run(reloadEnv()))];
     run(Promise.all([api.status().then(setStatus), reloadEnv()]));
     return () => subs.forEach((s) => void s.then((off) => off()));
   }, [refresh, run, reloadEnv]);
