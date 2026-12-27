@@ -1,7 +1,8 @@
 //! End-to-end tests of the engine against real temporary folders.
 
 use matter_core::{
-    query::{ListQuery, Object},
+    filter::Rule,
+    query::{self, ListQuery, Object},
     roots,
     settings::{Pace, Settings},
     Engine,
@@ -36,7 +37,7 @@ impl Lab {
         p
     }
     fn open(&self) -> Engine {
-        let e = Engine::open(&self.db, |_| {}).unwrap();
+        let e = Engine::open(&self.db, env!("CARGO_BIN_EXE_matter-extract").into(), |_| {}).unwrap();
         let mut s = e.settings();
         s.pace = Pace::Full;
         e.update_settings(s).unwrap();
@@ -50,8 +51,13 @@ impl Lab {
     }
 }
 
-fn find(e: &Engine, text: &str) -> Vec<Object> {
-    e.list(&ListQuery { text: text.into(), include_folders: true, limit: 100, ..Default::default() }).unwrap().items
+fn list(e: &Engine, q: ListQuery) -> Vec<Object> {
+    let q = ListQuery { limit: 100, ..q };
+    e.db().read(|c| query::list(c, &q)).unwrap().items.into_iter().map(|i| i.object).collect()
+}
+
+fn find(e: &Engine, name: &str) -> Vec<Object> {
+    list(e, ListQuery { rules: vec![Rule::new("name", "contains", name)], include_folders: true, ..Default::default() })
 }
 
 fn one(e: &Engine, text: &str) -> Object {
@@ -292,5 +298,5 @@ fn search_treats_symbols_as_text() {
     let e = lab.indexed();
     assert_eq!(find(&e, "%_").len(), 1);
     assert!(find(&e, "\" OR *").is_empty());
-    assert_eq!(find(&e, "real txt").len(), 1);
+    assert_eq!(list(&e, ListQuery { text: "real txt".into(), ..Default::default() }).len(), 1);
 }
