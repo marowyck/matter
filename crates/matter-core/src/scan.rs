@@ -217,6 +217,12 @@ pub fn sync_dir(db: &Db, ex: &Exclusions, root_id: i64, root: &str, dir: &str) -
         }
         if kind_changed {
             tx.execute("UPDATE objects SET kind = ?2, category = ?2 WHERE path = ?1", [dir, kind])?;
+            // Everything below now belongs to something else.
+            let (lo, hi) = subtree(dir);
+            tx.execute(
+                "UPDATE objects SET relate_pending = 1 WHERE path = ?1 OR (path > ?2 AND path < ?3)",
+                [dir, &lo, &hi],
+            )?;
         }
         tx.execute("DELETE FROM indexing_errors WHERE path = ?1 AND stage = 'scan'", [dir])?;
         Ok(())
@@ -272,7 +278,7 @@ fn upsert(tx: &Transaction, root_id: i64, parent: &str, e: &Entry, key: Option<&
         let content = !e.is_dir && (r.size != e.size || r.modified != e.modified || r.is_dir != e.is_dir);
         tx.prepare_cached(
             "UPDATE objects SET root_id = ?2, path = ?3, name = ?4, size = ?5, created_at = ?6, modified_at = ?7,
-                    indexed_at = ?8, file_key = ?9, deleted_at = NULL,
+                    indexed_at = ?8, file_key = ?9, deleted_at = NULL, relate_pending = 1,
                     kind = CASE WHEN (kind = 'file') = (?10 = 'file') THEN kind ELSE ?10 END,
                     category = CASE WHEN (kind = 'file') = (?10 = 'file') THEN category ELSE ?11 END,
                     hash = CASE WHEN ?12 THEN NULL ELSE hash END,
@@ -312,7 +318,7 @@ fn upsert(tx: &Transaction, root_id: i64, parent: &str, e: &Entry, key: Option<&
             tx.prepare_cached(
                 "UPDATE objects SET root_id = ?2, path = ?3, parent = ?4, name = ?5, ext = ?6, mime = ?7,
                         category = CASE WHEN kind = 'file' THEN ?8 ELSE category END,
-                        size = ?9, modified_at = ?10, indexed_at = ?11, deleted_at = NULL WHERE id = ?1",
+                        size = ?9, modified_at = ?10, indexed_at = ?11, deleted_at = NULL, relate_pending = 1 WHERE id = ?1",
             )?
             .execute(params![id, root_id, e.path, parent, e.name, ext, ft.mime, category, e.size, e.modified, now])?;
             if e.is_dir {
@@ -364,7 +370,7 @@ fn move_subtree(tx: &Transaction, root_id: i64, old: &str, new: &str) -> Result<
     let (lo, hi) = subtree(old);
     tx.execute(
         "UPDATE objects SET root_id = ?1, path = ?2 || substr(path, length(?3) + 1),
-                parent = ?2 || substr(parent, length(?3) + 1)
+                parent = ?2 || substr(parent, length(?3) + 1), relate_pending = 1
          WHERE path > ?4 AND path < ?5",
         params![root_id, new, old, lo, hi],
     )?;

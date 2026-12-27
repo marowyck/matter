@@ -82,6 +82,25 @@ pub fn detect(name: &str, ext: &str) -> FileType {
     FileType { category, mime: Some(mime) }
 }
 
+/// Whether Matter can read text or details from this format.
+pub fn has_reader(ext: &str, path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let ft = detect(name, ext);
+    match ft.category {
+        "code" => true,
+        "document" => !matches!(ext, "doc" | "odt" | "epub"),
+        "spreadsheet" => ext != "xls",
+        "presentation" => ext != "ppt",
+        "data" => !matches!(ext, "db" | "sqlite" | "sqlite3"),
+        "image" => true,
+        "archive" => ext == "zip",
+        _ => {
+            matches!(ext, "bib" | "tex" | "gitignore" | "editorconfig" | "properties" | "gradle" | "diff" | "patch")
+                || name.starts_with('.')
+        }
+    }
+}
+
 /// Files Windows would run rather than display. Opening one needs confirmation.
 pub fn is_executable(ext: &str) -> bool {
     matches!(

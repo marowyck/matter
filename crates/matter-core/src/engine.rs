@@ -1,19 +1,21 @@
 //! The background service: owns the database, the watcher and the worker threads.
 
 use crate::{
+    analyze,
     db::Db,
-    fsinfo, now_ms, query, roots,
+    extract::{self, Extracted, Extractor},
+    filetype, fsinfo, now_ms, relate, roots,
     scan::{self, Exclusions},
     settings::{Pace, Settings},
     watch::Watch,
     Error, Result,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
 use std::{
     fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
@@ -31,12 +33,14 @@ const KEEP_DELETED_MS: i64 = 30 * 24 * 3600 * 1000;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    /// `idle`, `scanning`, `processing` or `paused`.
+    /// `idle`, `scanning`, `processing`, `connecting` or `paused`.
     pub state: &'static str,
     pub current: Option<String>,
     /// Files seen by the scan in progress.
     pub scanned: u64,
     pub queued: i64,
+    /// Objects whose connections are still to be worked out.
+    pub unconnected: i64,
     pub failed: i64,
     pub processed: u64,
 }
@@ -65,6 +69,7 @@ struct Shared {
     scanned: AtomicU64,
     processed: AtomicU64,
     current: Mutex<Option<String>>,
+    extractor: Mutex<Extractor>,
 }
 
 pub struct Engine {
@@ -77,7 +82,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Engine {
-    pub fn open(db_path: &Path, sink: impl Fn(EngineEvent) + Send + Sync + 'static) -> Result<Self> {
+    /// `worker` is a program that calls [`extract::worker_main`] when given [`extract::WORKER_ARG`].
+    pub fn open(db_path: &Path, worker: PathBuf, sink: impl Fn(EngineEvent) + Send + Sync + 'static) -> Result<Self> {
         let db = Db::open(db_path)?;
         db.write(|tx| {
             // Whatever was running when the process ended starts again.
@@ -99,6 +105,7 @@ impl Engine {
             scanned: AtomicU64::new(0),
             processed: AtomicU64::new(0),
             current: Mutex::default(),
+            extractor: Mutex::new(Extractor::new(worker)),
         });
         // Watch first, then scan: a change made in between is seen by at least one of them.
         for (id, path) in shared.db.read(roots::paths)? {
@@ -170,9 +177,17 @@ impl Engine {
     pub fn update_settings(&self, new: Settings) -> Result<()> {
         let (old, new) = (self.settings(), new.normalized());
         let rescan = old.excluded_dirs != new.excluded_dirs || old.excluded_exts != new.excluded_exts;
+        let reweigh = old.weights != new.weights;
         self.apply_settings(new)?;
         if rescan {
             self.rescan(None)?;
+        }
+        if reweigh {
+            self.shared.db.write(|tx| {
+                tx.execute("UPDATE objects SET relate_pending = 1", [])?;
+                Ok(())
+            })?;
+            self.shared.notify();
         }
         Ok(())
     }
@@ -272,13 +287,14 @@ impl Shared {
     }
 
     fn status(&self) -> Result<Status> {
-        let (queued, failed, scans): (i64, i64, i64) = self.db.read(|c| {
+        let (queued, failed, scans, unconnected): (i64, i64, i64, i64) = self.db.read(|c| {
             Ok(c.query_row(
                 "SELECT (SELECT count(*) FROM indexing_jobs WHERE status IN ('queued','running') AND kind = 'content'),
                         (SELECT count(*) FROM indexing_errors),
-                        (SELECT count(*) FROM indexing_jobs WHERE status IN ('queued','running') AND kind = 'scan')",
+                        (SELECT count(*) FROM indexing_jobs WHERE status IN ('queued','running') AND kind = 'scan'),
+                        (SELECT count(*) FROM objects WHERE relate_pending = 1 AND deleted_at IS NULL)",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?)
         })?;
         let state = if self.paused() {
@@ -287,6 +303,8 @@ impl Shared {
             "scanning"
         } else if queued > 0 {
             "processing"
+        } else if unconnected > 0 {
+            "connecting"
         } else {
             "idle"
         };
@@ -295,6 +313,7 @@ impl Shared {
             current: lock(&self.current).clone(),
             scanned: self.scanned.load(Relaxed),
             queued,
+            unconnected,
             failed,
             processed: self.processed.load(Relaxed),
         })
@@ -416,7 +435,12 @@ impl Shared {
                 }
             };
             if jobs.is_empty() {
-                self.sleep(TICK * 4);
+                // Connections are worked out once contents are known, so most files are compared only once.
+                match self.relate_some() {
+                    Ok(0) => self.sleep(TICK * 4),
+                    Ok(_) => {}
+                    Err(e) => self.report("connections", &e),
+                }
                 continue;
             }
             for job in jobs {
@@ -432,20 +456,48 @@ impl Shared {
                 }
                 self.processed.fetch_add(1, Relaxed);
                 self.changed.store(true, Relaxed);
-                // Resting in proportion to the work done bounds the share of CPU and disk used.
-                let rest = match self.settings().pace {
-                    Pace::Gentle => started.elapsed() * 3,
-                    Pace::Balanced => started.elapsed() / 2,
-                    Pace::Full => Duration::ZERO,
-                };
-                if !rest.is_zero() {
-                    std::thread::sleep(rest.min(Duration::from_secs(2)));
-                }
+                self.rest(started);
             }
             if !self.scanning.load(Relaxed) {
                 *lock(&self.current) = None;
             }
         }
+    }
+
+    /// Resting in proportion to the work done bounds the share of CPU and disk used.
+    fn rest(&self, started: Instant) {
+        let rest = match self.settings().pace {
+            Pace::Gentle => started.elapsed() * 3,
+            Pace::Balanced => started.elapsed() / 2,
+            Pace::Full => Duration::ZERO,
+        };
+        if !rest.is_zero() {
+            std::thread::sleep(rest.min(Duration::from_secs(2)));
+        }
+    }
+
+    /// Works out the connections of a few pending objects. Returns how many were done.
+    fn relate_some(&self) -> Result<usize> {
+        if self.scanning.load(Relaxed) {
+            return Ok(0);
+        }
+        let started = Instant::now();
+        // Containers first: files look up the container they belong to.
+        let ids: Vec<i64> = self.db.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id FROM objects WHERE relate_pending = 1 AND deleted_at IS NULL ORDER BY kind = 'file', id LIMIT 24",
+            )?;
+            let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(v)
+        })?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let weights = self.settings().weights;
+        self.db.write(|tx| ids.iter().try_for_each(|id| relate::relate(tx, *id, &weights)))?;
+        self.changed.store(true, Relaxed);
+        self.rest(started);
+        Ok(ids.len())
     }
 
     fn claim_content(&self, n: i64) -> Result<Vec<ContentJob>> {
@@ -484,30 +536,65 @@ impl Shared {
         })
     }
 
-    fn process_content(&self, job: &ContentJob) -> Result<()> {
+    /// Hashes a file and, where the format allows, reads its text.
+    fn read_content(&self, job: &ContentJob) -> Result<(Option<String>, &'static str, Extracted)> {
+        let none = Extracted::default;
         let limit = self.settings().max_content_mb.saturating_mul(1 << 20);
-        let outcome = if job.size as u64 > limit {
-            Ok(None)
-        } else {
-            let read = self.db.read(|c| roots::authorized_path(c, job.object));
-            read.and_then(|p| hash_file(&p, limit, &self.stop).map_err(|e| Error::io(&job.path, e)))
+        if job.size as u64 > limit {
+            return Ok((None, "too_large", none()));
+        }
+        let path = self.db.read(|c| roots::authorized_path(c, job.object))?;
+        let Some(hash) = hash_file(&path, limit, &self.stop).map_err(|e| Error::io(&job.path, e))? else {
+            return Ok((None, "too_large", none()));
         };
+        let ext = filetype::extension(&job.path);
+        if !filetype::has_reader(&ext, &job.path) {
+            return Ok((Some(hash), "unsupported", none()));
+        }
+        if job.size as u64 > extract::MAX_FILE {
+            return Ok((Some(hash), "too_large", none()));
+        }
+        match lock(&self.extractor).run(&path, &ext, || self.stopped()) {
+            Ok(e) => {
+                let status = match &e.text {
+                    Some(t) if t.trim().is_empty() => "empty",
+                    Some(_) => "extracted",
+                    None => "metadata",
+                };
+                Ok((Some(hash), status, e))
+            }
+            // The bytes were readable, so the hash is kept and only the text is missing.
+            Err(m) => Ok((Some(hash), "failed", Extracted { meta: vec![("error".into(), m)], ..none() })),
+        }
+    }
+
+    fn process_content(&self, job: &ContentJob) -> Result<()> {
+        let outcome = self.read_content(job);
         if self.stopped() {
             return Ok(());
         }
         let gone = matches!(&outcome, Err(Error::NotFound(_)))
             || matches!(&outcome, Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound);
+        // Analysis happens before the transaction, so writers wait as little as possible.
+        let facts = match &outcome {
+            Ok((_, _, Extracted { text: Some(t), .. })) => {
+                (analyze::terms(t), analyze::references(t, &filetype::extension(&job.path)))
+            }
+            _ => Default::default(),
+        };
         self.db.write(|tx| {
             // If the file changed meanwhile, the job was queued again and must stay.
             let done = "DELETE FROM indexing_jobs WHERE id = ?1 AND status = 'running'";
-            match &outcome {
-                Ok(hash) => {
-                    let status = if hash.is_some() { "hashed" } else { "too_large" };
-                    tx.execute(
-                        "UPDATE objects SET hash = ?2, extraction_status = ?3 WHERE id = ?1 AND size = ?4 AND modified_at IS ?5",
+            match outcome {
+                Ok((hash, status, e)) => {
+                    let current = tx.execute(
+                        "UPDATE objects SET hash = ?2, extraction_status = ?3, relate_pending = 1
+                         WHERE id = ?1 AND size = ?4 AND modified_at IS ?5",
                         params![job.object, hash, status, job.size, job.modified],
                     )?;
-                    tx.execute("DELETE FROM indexing_errors WHERE path = ?1 AND stage = 'content'", [&job.path])?;
+                    if current > 0 {
+                        store_content(tx, job, e, &facts.0, &facts.1)?;
+                    }
                     tx.execute(done, [job.id])?;
                 }
                 // The scanner or the watcher records the deletion itself.
@@ -515,7 +602,10 @@ impl Shared {
                     tx.execute(done, [job.id])?;
                 }
                 Err(e) if job.attempts + 1 >= MAX_ATTEMPTS => {
-                    tx.execute("UPDATE indexing_jobs SET status = 'failed', attempts = attempts + 1 WHERE id = ?1 AND status = 'running'", [job.id])?;
+                    tx.execute(
+                        "UPDATE indexing_jobs SET status = 'failed', attempts = attempts + 1 WHERE id = ?1 AND status = 'running'",
+                        [job.id],
+                    )?;
                     scan::record_error(tx, Some(job.root), Some(job.object), &job.path, "content", &e.to_string())?;
                 }
                 Err(_) => {
@@ -641,6 +731,53 @@ impl Shared {
     }
 }
 
+fn store_content(
+    tx: &Transaction,
+    job: &ContentJob,
+    e: Extracted,
+    terms: &[(String, i64)],
+    refs: &[analyze::Ref],
+) -> Result<()> {
+    let id = job.object;
+    tx.execute("DELETE FROM indexing_errors WHERE path = ?1 AND stage = 'content'", [&job.path])?;
+    for table in ["extracted_content", "object_terms", "object_refs", "object_metadata"] {
+        tx.prepare_cached(&format!("DELETE FROM {table} WHERE object_id = ?1"))?.execute([id])?;
+    }
+    for (k, v) in &e.meta {
+        if k == "error" {
+            scan::record_error(tx, Some(job.root), Some(id), &job.path, "content", v)?;
+        } else {
+            tx.prepare_cached(
+                "INSERT INTO object_metadata(object_id, key, value) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            )?
+            .execute(params![id, k, v])?;
+        }
+    }
+    if let Some(t) = &e.text {
+        tx.prepare_cached(
+            "INSERT INTO extracted_content(object_id, text, truncated, extracted_at) VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![id, t, e.truncated, now_ms()])?;
+    }
+    let mut st = tx.prepare_cached(
+        "INSERT INTO object_terms(object_id, term, count) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+    )?;
+    for (t, n) in terms {
+        st.execute(params![id, t, n])?;
+    }
+    let name: String = tx.query_row("SELECT name FROM objects WHERE id = ?1", [id], |r| r.get(0))?;
+    for t in analyze::name_terms(&name) {
+        st.execute(params![id, format!("{}{t}", analyze::NAME), 1])?;
+    }
+    let mut st = tx.prepare_cached(
+        "INSERT INTO object_refs(object_id, how, raw, base) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+    )?;
+    for r in refs {
+        st.execute(params![id, r.how, r.raw, r.base])?;
+    }
+    Ok(())
+}
+
 /// BLAKE3 of a file, or `None` if it grew past the limit while being read.
 fn hash_file(path: &Path, limit: u64, stop: &AtomicBool) -> std::io::Result<Option<String>> {
     let mut file = File::open(path)?;
@@ -657,12 +794,5 @@ fn hash_file(path: &Path, limit: u64, stop: &AtomicBool) -> std::io::Result<Opti
             return Ok(None);
         }
         hasher.update(&buf[..n]);
-    }
-}
-
-/// Convenience used by commands and tests.
-impl Engine {
-    pub fn list(&self, q: &query::ListQuery) -> Result<query::Page> {
-        self.shared.db.read(|c| query::list(c, q))
     }
 }
