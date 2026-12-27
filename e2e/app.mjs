@@ -35,7 +35,12 @@ export class Desktop {
       },
       stdio: "inherit",
     });
-    for (let i = 0; ; i++) {
+    // A first start on a fresh machine can take much longer than usual.
+    const deadline = Date.now() + 90_000;
+    let last;
+    for (;;) {
+      if (this.app.exitCode !== null) throw new Error(`Matter closed at start with code ${this.app.exitCode}`);
+      if (Date.now() > deadline) throw new Error(`The window did not answer: ${last ?? "no page"}`);
       try {
         this.browser = await chromium.connectOverCDP(`http://127.0.0.1:${this.port}`);
         const page = this.browser.contexts()[0]?.pages()[0];
@@ -47,7 +52,7 @@ export class Desktop {
           return (this.page = page);
         }
       } catch (e) {
-        if (i > 60) throw e;
+        last = e.message;
       }
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -73,8 +78,9 @@ export class Desktop {
   go(name) {
     return this.page.getByRole("navigation", { name: "Sections" }).getByRole("button", { name }).click();
   }
-  shot(name) {
-    return this.page.screenshot({ path: path.join(out, `${name}.png`) });
+  async shot(name) {
+    if (!this.page) return;
+    await this.page.screenshot({ path: path.join(out, `${name}.png`) });
   }
 }
 
