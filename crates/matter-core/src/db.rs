@@ -10,9 +10,12 @@ use std::{
     time::Duration,
 };
 
-const MIGRATIONS: &[&str] =
-    &[include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_semantics.sql")];
-const MAX_IDLE_READERS: usize = 4;
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_semantics.sql"),
+    include_str!("../migrations/0003_scale.sql"),
+];
+const MAX_IDLE_READERS: usize = 8;
 
 pub struct Db {
     path: PathBuf,
@@ -25,6 +28,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// Queries that start from one object write `+type`, `+kind` and so on: the plus keeps SQLite
+// from walking every row of that kind through its index, which it prefers without statistics.
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -35,7 +40,9 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        conn.pragma_update(None, "cache_size", -32_000)?;
+        conn.pragma_update(None, "cache_size", -64_000)?;
+        // Terms land all over a large index. Flushing less often lets many changes share a page.
+        conn.pragma_update(None, "wal_autocheckpoint", 8_000)?;
         migrate(&mut conn)?;
         Ok(Self { path: path.into(), writer: Mutex::new(conn), readers: Mutex::default() })
     }
@@ -63,6 +70,7 @@ impl Db {
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
                 c.busy_timeout(Duration::from_secs(10))?;
+                c.pragma_update(None, "cache_size", -16_000)?;
                 c
             }
         };

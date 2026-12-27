@@ -294,7 +294,7 @@ pub fn detail(c: &Connection, id: i64) -> Result<Detail> {
             "SELECT count(*) FROM relationships WHERE source_id = ?1 OR (target_id = ?1 AND type <> 'belongs_to')", [id], |r| r.get(0))?,
         contents: c.query_row(
             "SELECT count(*) FROM relationships r JOIN objects o ON o.id = r.source_id
-             WHERE r.target_id = ?1 AND r.type = 'belongs_to' AND o.deleted_at IS NULL", [id], |r| r.get(0))?,
+             WHERE r.target_id = ?1 AND +r.type = 'belongs_to' AND o.deleted_at IS NULL", [id], |r| r.get(0))?,
         events: c
             .prepare_cached("SELECT kind, detail, at FROM object_events WHERE object_id = ?1 ORDER BY id DESC LIMIT 200")?
             .query_map([id], |r| Ok(Event { kind: r.get(0)?, detail: r.get(1)?, at: r.get(2)? }))?
@@ -412,13 +412,12 @@ pub fn overview(c: &Connection) -> Result<Overview> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut top = c.prepare_cached(
         "SELECT o.id, o.name, o.category FROM relationships r JOIN objects o ON o.id = r.source_id
-         WHERE r.target_id = ?1 AND r.type = 'belongs_to' AND o.kind = 'file' AND o.deleted_at IS NULL
-         ORDER BY (SELECT count(*) FROM relationships d WHERE (d.source_id = o.id OR d.target_id = o.id) AND d.type <> 'belongs_to') DESC,
-                  o.modified_at DESC LIMIT 16",
+         WHERE r.target_id = ?1 AND +r.type = 'belongs_to' AND o.kind = 'file' AND o.deleted_at IS NULL
+         ORDER BY o.strength DESC, o.modified_at DESC LIMIT 16",
     )?;
     let mut mix = c.prepare_cached(
         "SELECT o.category, count(*) FROM relationships r JOIN objects o ON o.id = r.source_id
-         WHERE r.target_id = ?1 AND r.type = 'belongs_to' AND o.kind = 'file' AND o.deleted_at IS NULL GROUP BY 1 ORDER BY 2 DESC",
+         WHERE r.target_id = ?1 AND +r.type = 'belongs_to' AND o.kind = 'file' AND o.deleted_at IS NULL GROUP BY 1 ORDER BY 2 DESC",
     )?;
     for p in &mut containers {
         p.top = top.query_map([p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;

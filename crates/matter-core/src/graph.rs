@@ -53,7 +53,7 @@ pub struct GraphQuery {
 }
 
 const NODE: &str = "o.id, o.name, o.kind, o.category, o.ext, o.size, o.modified_at,
-    (SELECT target_id FROM relationships b WHERE b.source_id = o.id AND b.type = 'belongs_to' ORDER BY b.confidence DESC LIMIT 1),
+    (SELECT target_id FROM relationships b WHERE b.source_id = o.id AND +b.type = 'belongs_to' ORDER BY b.confidence DESC LIMIT 1),
     (SELECT count(*) FROM relationships d WHERE (d.source_id = o.id OR d.target_id = o.id) AND d.type <> 'belongs_to')";
 
 fn node(r: &Row) -> rusqlite::Result<Node> {
@@ -91,8 +91,8 @@ pub fn overview(c: &Connection, q: &GraphQuery) -> Result<Graph> {
         .prepare(&format!(
             "WITH pick AS (
                SELECT o.id, o.modified_at m,
-                 (SELECT target_id FROM relationships b WHERE b.source_id = o.id AND b.type = 'belongs_to' LIMIT 1) box,
-                 (SELECT coalesce(sum(d.confidence), 0) FROM relationships d WHERE (d.source_id = o.id OR d.target_id = o.id) AND d.type <> 'belongs_to') w
+                 (SELECT target_id FROM relationships b WHERE b.source_id = o.id AND +b.type = 'belongs_to' LIMIT 1) box,
+                 round(o.strength, 6) w
                FROM objects o WHERE {cond}),
              ranked AS (SELECT id, w, m, row_number() OVER (PARTITION BY box ORDER BY w DESC, m DESC) place, count(*) OVER (PARTITION BY box) n FROM pick)
              SELECT id FROM ranked ORDER BY (place - 1) / 6, n DESC, w DESC, m DESC LIMIT ?"
@@ -110,7 +110,7 @@ pub fn induced(c: &Connection, ids: &[i64]) -> Result<Graph> {
     let nodes = c
         .prepare_cached(&format!(
             "WITH want AS (SELECT value id FROM json_each(?1)),
-                  boxes AS (SELECT DISTINCT target_id id FROM relationships WHERE type = 'belongs_to' AND source_id IN (SELECT id FROM want))
+                  boxes AS (SELECT DISTINCT target_id id FROM relationships WHERE +type = 'belongs_to' AND source_id IN (SELECT id FROM want))
              SELECT {NODE} FROM objects o WHERE o.id IN (SELECT id FROM want UNION SELECT id FROM boxes) AND o.deleted_at IS NULL"
         ))?
         .query_map([&json], node)?

@@ -118,7 +118,9 @@ fn quote(v: &str) -> String {
 
 /// Full-text phrase whose last word may be incomplete, or `None` without any letter or digit.
 pub fn phrase(v: &str) -> Option<String> {
-    v.chars().any(char::is_alphanumeric).then(|| format!("{}*", quote(v)))
+    // A single Latin letter would match nearly every file.
+    let letters = v.chars().filter(|c| c.is_alphanumeric()).map(|c| 1 + usize::from(!c.is_ascii())).sum::<usize>();
+    (letters >= 2).then(|| format!("{}*", quote(v)))
 }
 
 struct Sql {

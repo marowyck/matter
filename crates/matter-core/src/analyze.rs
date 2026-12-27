@@ -54,7 +54,12 @@ pub fn terms(text: &str) -> Vec<(String, i64)> {
         *e.entry(format!("email:{}", m.as_str().to_lowercase())).or_default() += 1;
     }
     for m in URL.captures_iter(text).take(200) {
-        *e.entry(format!("url:{}", m[1].trim_end_matches(['/', '.']).to_lowercase())).or_default() += 1;
+        let address = m[1].trim_end_matches(['/', '.']).to_lowercase();
+        // Every project runs on this machine, so it connects nothing.
+        let host = address.split(['/', ':', '?']).next().unwrap_or_default();
+        if !matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "example.com" | "www.w3.org") {
+            *e.entry(format!("url:{address}")).or_default() += 1;
+        }
     }
     for m in CODE.find_iter(text).take(200) {
         *e.entry(format!("code:{}", m.as_str())).or_default() += 1;
@@ -180,6 +185,7 @@ mod tests {
         assert_eq!(t[0], ("postgres".into(), 2));
         let has = |s: &str| t.iter().any(|(x, _)| x == s);
         assert!(has("code:INV-0412") && has("email:a@b.com") && has("url:x.org/a"));
+        assert!(!terms("see http://localhost:3000/a").iter().any(|t| t.0.starts_with("url:")));
         assert!(!has("the") && !has("deadbeefcafe") && !has("12345"));
     }
 

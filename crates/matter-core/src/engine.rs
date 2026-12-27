@@ -4,7 +4,9 @@ use crate::{
     analyze,
     db::Db,
     extract::{self, Extracted, Extractor},
-    filetype, fsinfo, now_ms, relate, roots,
+    filetype, fsinfo, now_ms,
+    relate::{self, Corpus},
+    roots,
     scan::{self, Exclusions},
     settings::{Pace, Settings},
     watch::Watch,
@@ -242,6 +244,7 @@ impl Drop for Engine {
     }
 }
 
+#[derive(Clone)]
 struct ContentJob {
     id: i64,
     object: i64,
@@ -426,8 +429,9 @@ impl Shared {
     // ---- contents ----
 
     fn content_loop(&self) {
+        let mut corpus = None;
         while self.ready() {
-            let jobs = match self.claim_content(32) {
+            let jobs = match self.claim_content(256) {
                 Ok(j) => j,
                 Err(e) => {
                     self.report("content queue", &e);
@@ -436,28 +440,45 @@ impl Shared {
             };
             if jobs.is_empty() {
                 // Connections are worked out once contents are known, so most files are compared only once.
-                match self.relate_some() {
-                    Ok(0) => self.sleep(TICK * 4),
+                match self.relate_some(&mut corpus) {
+                    Ok(0) => {
+                        corpus = None;
+                        self.sleep(TICK * 4);
+                    }
                     Ok(_) => {}
                     Err(e) => self.report("connections", &e),
                 }
                 continue;
             }
-            for job in jobs {
+            corpus = None;
+            let mut read = Vec::new();
+            let mut opened = Instant::now();
+            let width = self.settings().pace.parallel_reads();
+            for group in jobs.chunks(width) {
                 if !self.ready() {
                     return;
                 }
                 let started = Instant::now();
                 if !self.scanning.load(Relaxed) {
-                    *lock(&self.current) = Some(job.path.clone());
+                    *lock(&self.current) = Some(group[0].path.clone());
                 }
-                if let Err(e) = self.process_content(&job) {
-                    self.report("content", &e);
+                // Windows checks each file the first time a program opens it. That is waiting, not work,
+                // so a few files are opened at once.
+                let hashed: Vec<_> = std::thread::scope(|s| {
+                    let running: Vec<_> = group.iter().map(|j| s.spawn(|| self.hash_content(j))).collect();
+                    running.into_iter().map(|t| t.join().expect("hashing does not panic")).collect()
+                });
+                for (job, hashed) in group.iter().zip(hashed) {
+                    read.extend(self.read_job(job.clone(), hashed));
                 }
-                self.processed.fetch_add(1, Relaxed);
-                self.changed.store(true, Relaxed);
                 self.rest(started);
+                // Small groups share a transaction, which the text index handles far better.
+                if opened.elapsed() > Duration::from_millis(1_200) {
+                    self.save(std::mem::take(&mut read));
+                    opened = Instant::now();
+                }
             }
+            self.save(read);
             if !self.scanning.load(Relaxed) {
                 *lock(&self.current) = None;
             }
@@ -477,7 +498,7 @@ impl Shared {
     }
 
     /// Works out the connections of a few pending objects. Returns how many were done.
-    fn relate_some(&self) -> Result<usize> {
+    fn relate_some(&self, corpus: &mut Option<Corpus>) -> Result<usize> {
         if self.scanning.load(Relaxed) {
             return Ok(0);
         }
@@ -494,7 +515,11 @@ impl Shared {
             return Ok(0);
         }
         let weights = self.settings().weights;
-        self.db.write(|tx| ids.iter().try_for_each(|id| relate::relate(tx, *id, &weights)))?;
+        if corpus.as_ref().is_none_or(Corpus::is_stale) {
+            *corpus = Some(self.db.read(Corpus::load)?);
+        }
+        let corpus = corpus.as_mut().expect("loaded above");
+        self.db.write(|tx| ids.iter().try_for_each(|id| relate::relate(tx, *id, &weights, corpus)))?;
         self.changed.store(true, Relaxed);
         self.rest(started);
         Ok(ids.len())
@@ -536,15 +561,25 @@ impl Shared {
         })
     }
 
-    /// Hashes a file and, where the format allows, reads its text.
-    fn read_content(&self, job: &ContentJob) -> Result<(Option<String>, &'static str, Extracted)> {
-        let none = Extracted::default;
+    /// The real path and hash of a file, or `None` when it is over the size limit.
+    fn hash_content(&self, job: &ContentJob) -> Result<Option<(PathBuf, String)>> {
         let limit = self.settings().max_content_mb.saturating_mul(1 << 20);
         if job.size as u64 > limit {
-            return Ok((None, "too_large", none()));
+            return Ok(None);
         }
         let path = self.db.read(|c| roots::authorized_path(c, job.object))?;
-        let Some(hash) = hash_file(&path, limit, &self.stop).map_err(|e| Error::io(&job.path, e))? else {
+        let hash = hash_file(&path, limit, &self.stop).map_err(|e| Error::io(&job.path, e))?;
+        Ok(hash.map(|h| (path, h)))
+    }
+
+    /// Reads the text of a hashed file where the format allows it.
+    fn read_content(
+        &self,
+        job: &ContentJob,
+        hashed: Result<Option<(PathBuf, String)>>,
+    ) -> Result<(Option<String>, &'static str, Extracted)> {
+        let none = Extracted::default;
+        let Some((path, hash)) = hashed? else {
             return Ok((None, "too_large", none()));
         };
         let ext = filetype::extension(&job.path);
@@ -568,56 +603,36 @@ impl Shared {
         }
     }
 
-    fn process_content(&self, job: &ContentJob) -> Result<()> {
-        let outcome = self.read_content(job);
+    /// Reads and analyses one file. Nothing is returned when the application is closing.
+    fn read_job(&self, job: ContentJob, hashed: Result<Option<(PathBuf, String)>>) -> Option<ReadJob> {
+        let outcome = self.read_content(&job, hashed);
         if self.stopped() {
-            return Ok(());
+            return None;
         }
-        let gone = matches!(&outcome, Err(Error::NotFound(_)))
-            || matches!(&outcome, Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound);
         // Analysis happens before the transaction, so writers wait as little as possible.
-        let facts = match &outcome {
+        let (terms, refs) = match &outcome {
             Ok((_, _, Extracted { text: Some(t), .. })) => {
                 (analyze::terms(t), analyze::references(t, &filetype::extension(&job.path)))
             }
             _ => Default::default(),
         };
-        self.db.write(|tx| {
-            // If the file changed meanwhile, the job was queued again and must stay.
-            let done = "DELETE FROM indexing_jobs WHERE id = ?1 AND status = 'running'";
-            match outcome {
-                Ok((hash, status, e)) => {
-                    let current = tx.execute(
-                        "UPDATE objects SET hash = ?2, extraction_status = ?3, relate_pending = 1
-                         WHERE id = ?1 AND size = ?4 AND modified_at IS ?5",
-                        params![job.object, hash, status, job.size, job.modified],
-                    )?;
-                    if current > 0 {
-                        store_content(tx, job, e, &facts.0, &facts.1)?;
-                    }
-                    tx.execute(done, [job.id])?;
-                }
-                // The scanner or the watcher records the deletion itself.
-                Err(_) if gone => {
-                    tx.execute(done, [job.id])?;
-                }
-                Err(e) if job.attempts + 1 >= MAX_ATTEMPTS => {
-                    tx.execute(
-                        "UPDATE indexing_jobs SET status = 'failed', attempts = attempts + 1 WHERE id = ?1 AND status = 'running'",
-                        [job.id],
-                    )?;
-                    scan::record_error(tx, Some(job.root), Some(job.object), &job.path, "content", &e.to_string())?;
-                }
-                Err(_) => {
-                    let wait = 2_000 * 4_i64.pow(job.attempts as u32);
-                    tx.execute(
-                        "UPDATE indexing_jobs SET status = 'queued', attempts = attempts + 1, not_before = ?2 WHERE id = ?1 AND status = 'running'",
-                        [job.id, now_ms() + wait],
-                    )?;
+        Some(ReadJob { job, outcome, terms, refs })
+    }
+
+    fn save(&self, read: Vec<ReadJob>) {
+        if read.is_empty() {
+            return;
+        }
+        if self.db.write(|tx| read.iter().try_for_each(|r| save_one(tx, r))).is_err() {
+            // One bad file must not hold back the others in its group.
+            for r in &read {
+                if let Err(e) = self.db.write(|tx| save_one(tx, r)) {
+                    self.report("content", &e);
                 }
             }
-            Ok(())
-        })
+        }
+        self.processed.fetch_add(read.len() as u64, Relaxed);
+        self.changed.store(true, Relaxed);
     }
 
     // ---- watching and notifying the interface ----
@@ -731,10 +746,56 @@ impl Shared {
     }
 }
 
+struct ReadJob {
+    job: ContentJob,
+    outcome: Result<(Option<String>, &'static str, Extracted)>,
+    terms: Vec<(String, i64)>,
+    refs: Vec<analyze::Ref>,
+}
+
+fn save_one(tx: &Transaction, ReadJob { job, outcome, terms, refs }: &ReadJob) -> Result<()> {
+    let gone = matches!(outcome, Err(Error::NotFound(_)))
+        || matches!(outcome, Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound);
+    // If the file changed meanwhile, the job was queued again and must stay.
+    let done = "DELETE FROM indexing_jobs WHERE id = ?1 AND status = 'running'";
+    match outcome {
+        Ok((hash, status, e)) => {
+            let current = tx.execute(
+                "UPDATE objects SET hash = ?2, extraction_status = ?3, relate_pending = 1
+                 WHERE id = ?1 AND size = ?4 AND modified_at IS ?5",
+                params![job.object, hash, status, job.size, job.modified],
+            )?;
+            if current > 0 {
+                store_content(tx, job, e, terms, refs)?;
+            }
+            tx.execute(done, [job.id])?;
+        }
+        // The scanner or the watcher records the deletion itself.
+        Err(_) if gone => {
+            tx.execute(done, [job.id])?;
+        }
+        Err(e) if job.attempts + 1 >= MAX_ATTEMPTS => {
+            tx.execute(
+                "UPDATE indexing_jobs SET status = 'failed', attempts = attempts + 1 WHERE id = ?1 AND status = 'running'",
+                [job.id],
+            )?;
+            scan::record_error(tx, Some(job.root), Some(job.object), &job.path, "content", &e.to_string())?;
+        }
+        Err(_) => {
+            let wait = 2_000 * 4_i64.pow(job.attempts as u32);
+            tx.execute(
+                "UPDATE indexing_jobs SET status = 'queued', attempts = attempts + 1, not_before = ?2 WHERE id = ?1 AND status = 'running'",
+                [job.id, now_ms() + wait],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn store_content(
     tx: &Transaction,
     job: &ContentJob,
-    e: Extracted,
+    e: &Extracted,
     terms: &[(String, i64)],
     refs: &[analyze::Ref],
 ) -> Result<()> {

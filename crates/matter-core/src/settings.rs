@@ -30,6 +30,17 @@ pub struct Weights {
     pub temporal: f64,
 }
 
+impl Pace {
+    /// Files opened at the same time.
+    pub fn parallel_reads(self) -> usize {
+        match self {
+            Pace::Gentle => 1,
+            Pace::Balanced => 3,
+            Pace::Full => 6,
+        }
+    }
+}
+
 impl Default for Weights {
     fn default() -> Self {
         Self {

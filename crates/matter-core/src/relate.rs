@@ -8,7 +8,7 @@
 use crate::{analyze, now_ms, settings::Weights, Error, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, rc::Rc};
 
 /// Types a user can choose. The engine itself only infers some of them.
 pub const TYPES: &[&str] = &[
@@ -84,8 +84,58 @@ pub fn combine(weights: impl Iterator<Item = f64>) -> f64 {
     1.0 - weights.fold(1.0, |p, w| p * (1.0 - w.clamp(0.0, 1.0)))
 }
 
+/// A term with its TF-IDF weight and the number of files that contain it.
+type Term = (String, f64, i64);
+
+/// How common each term is, remembered between objects. Counting again for
+/// every comparison would dominate the work on a large index.
+pub struct Corpus {
+    files: i64,
+    frequency: HashMap<String, i64>,
+    /// Files next to each other are compared with the same candidates.
+    seen: HashMap<i64, Rc<Vec<Term>>>,
+    served: usize,
+}
+
+impl Corpus {
+    pub fn load(c: &Connection) -> Result<Self> {
+        let files =
+            c.query_row("SELECT count(*) FROM objects WHERE kind = 'file' AND deleted_at IS NULL", [], |r| r.get(0))?;
+        Ok(Self { files, frequency: HashMap::new(), seen: HashMap::new(), served: 0 })
+    }
+
+    /// Old counts drift from the index, and the memory they take has a limit.
+    pub fn is_stale(&self) -> bool {
+        self.served >= 5_000 || self.frequency.len() >= 300_000
+    }
+
+    fn terms(&mut self, c: &Connection, id: i64) -> Result<Rc<Vec<Term>>> {
+        if let Some(v) = self.seen.get(&id) {
+            return Ok(v.clone());
+        }
+        let v = Rc::new(weighted(c, id, self)?);
+        if self.seen.len() >= 4_000 {
+            self.seen.clear();
+        }
+        self.seen.insert(id, v.clone());
+        Ok(v)
+    }
+
+    fn of(&mut self, c: &Connection, term: &str) -> Result<i64> {
+        if let Some(n) = self.frequency.get(term) {
+            return Ok(*n);
+        }
+        let n = c
+            .prepare_cached("SELECT count(*) FROM (SELECT 1 FROM object_terms WHERE term = ?1 LIMIT 1000)")?
+            .query_row([term], |r| r.get(0))?;
+        self.frequency.insert(term.to_owned(), n);
+        Ok(n)
+    }
+}
+
 /// Works out every inferred connection of one object and stores the difference.
-pub fn relate(c: &Connection, id: i64, w: &Weights) -> Result<()> {
+pub fn relate(c: &Connection, id: i64, w: &Weights, corpus: &mut Corpus) -> Result<()> {
+    corpus.served += 1;
     let o = c
         .prepare_cached(&format!("SELECT {OBJ} FROM objects o WHERE o.id = ?1 AND o.deleted_at IS NULL"))?
         .query_row([id], obj)
@@ -97,7 +147,7 @@ pub fn relate(c: &Connection, id: i64, w: &Weights) -> Result<()> {
             references(c, &o, w, &mut f)?;
             duplicates(c, &o, w, &mut f)?;
             versions(c, &o, w, &mut f)?;
-            similar(c, &o, w, &mut f)?;
+            similar(c, &o, w, corpus, &mut f)?;
             near_in_time(c, &o, w, &mut f)?;
         }
         store(c, id, f)?;
@@ -134,7 +184,7 @@ fn structure(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> 
 
 fn container(c: &Connection, id: i64) -> Result<Option<i64>> {
     Ok(c.prepare_cached(
-        "SELECT target_id FROM relationships WHERE source_id = ?1 AND type = 'belongs_to' AND origin = 'inferred'",
+        "SELECT target_id FROM relationships WHERE source_id = ?1 AND +type = 'belongs_to' AND origin = 'inferred'",
     )?
     .query_row([id], |r| r.get(0))
     .optional()?)
@@ -219,7 +269,7 @@ fn resolve(c: &Connection, src: &Obj, how: &str, raw: &str, base: &str) -> Resul
         return Ok(None);
     }
     let hits: Vec<(i64, String)> = c
-        .prepare_cached("SELECT id, name FROM objects WHERE name = ?1 COLLATE NOCASE AND kind = 'file' AND deleted_at IS NULL AND id <> ?2 LIMIT 40")?
+        .prepare_cached("SELECT id, name FROM objects WHERE name = ?1 COLLATE NOCASE AND +kind = 'file' AND +deleted_at IS NULL AND id <> ?2 LIMIT 40")?
         .query_map(params![base, src.id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     if hits.len() == 1 {
@@ -256,7 +306,7 @@ fn normalize(p: &str) -> String {
 fn duplicates(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> {
     let Some(hash) = o.hash.as_ref().filter(|_| o.size > 0) else { return Ok(()) };
     let ids: Vec<(i64, String)> = c
-        .prepare_cached("SELECT id, name FROM objects WHERE hash = ?1 AND kind = 'file' AND deleted_at IS NULL ORDER BY id LIMIT 200")?
+        .prepare_cached("SELECT id, name FROM objects WHERE hash = ?1 AND +kind = 'file' AND +deleted_at IS NULL ORDER BY +id LIMIT 200")?
         .query_map([hash], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let Some((first, _)) = ids.first() else { return Ok(()) };
@@ -271,7 +321,7 @@ fn duplicates(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()>
 fn versions(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> {
     let (base, marked) = analyze::version_base(&o.name);
     let near = "SELECT id, name, hash, created_at FROM objects
-                WHERE parent = ?1 AND ext = ?2 AND kind = 'file' AND deleted_at IS NULL AND id <> ?3 AND name LIKE ?4 ESCAPE '\\' LIMIT 50";
+                WHERE parent = ?1 AND +ext = ?2 AND +kind = 'file' AND +deleted_at IS NULL AND id <> ?3 AND name LIKE ?4 ESCAPE '\\' LIMIT 50";
     let like = format!("{}%", base.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
     let rows: Vec<(i64, String, Option<String>, Option<i64>)> = c
         .prepare_cached(near)?
@@ -295,19 +345,14 @@ fn versions(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> {
 }
 
 /// TF-IDF comparison. Candidates come from the inverted index, never from all pairs.
-fn similar(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> {
-    let n: i64 = c
-        .prepare_cached("SELECT count(*) FROM objects WHERE kind = 'file' AND deleted_at IS NULL")?
-        .query_row([], |r| r.get(0))?;
+fn similar(c: &Connection, o: &Obj, w: &Weights, corpus: &mut Corpus, f: &mut Found) -> Result<()> {
     // A term present in a large share of files says nothing about any two of them.
-    let common = (n / 10).clamp(8, 400);
-    let own = weighted(c, o.id, n)?;
-    let mut shared: HashMap<i64, Vec<(String, f64)>> = HashMap::new();
+    let common = (corpus.files / 10).clamp(8, 400);
+    let own = weighted(c, o.id, corpus)?;
+    let mut shared: HashMap<i64, f64> = HashMap::new();
     let mut used = 0;
-    let mut post = c.prepare_cached(
-        "SELECT t.object_id FROM object_terms t JOIN objects o ON o.id = t.object_id
-         WHERE t.term = ?1 AND t.object_id <> ?2 AND o.deleted_at IS NULL LIMIT 401",
-    )?;
+    let mut post =
+        c.prepare_cached("SELECT object_id FROM object_terms WHERE term = ?1 AND object_id <> ?2 LIMIT 401")?;
     for (term, weight, df) in &own {
         let quota = !term.contains(':');
         if *df < 2 || *df > common || (quota && used >= QUERY_TERMS) {
@@ -315,28 +360,33 @@ fn similar(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> {
         }
         used += usize::from(quota);
         for id in post.query_map(params![term, o.id], |r| r.get::<_, i64>(0))? {
-            shared.entry(id?).or_default().push((term.clone(), *weight));
+            *shared.entry(id?).or_default() += weight;
         }
     }
     // Rank cheaply by shared weight, then compare only the best candidates in full.
     let mut ranked: Vec<_> = shared.into_iter().collect();
-    ranked.sort_by(|a, b| {
-        let s = |v: &[(String, f64)]| v.iter().map(|x| x.1).sum::<f64>();
-        s(&b.1).total_cmp(&s(&a.1)).then(a.0.cmp(&b.0))
-    });
-    ranked.truncate(MAX_SIMILAR * 4);
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut alive = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1 AND deleted_at IS NULL)")?;
+    let mut best = Vec::new();
+    for (id, _) in ranked {
+        if best.len() == MAX_SIMILAR * 4 {
+            break;
+        }
+        if alive.query_row([id], |r| r.get(0))? {
+            best.push(id);
+        }
+    }
     // Pairs found from the other side stay in the comparison, or the two sides would undo each other.
     let known: Vec<i64> = c
         .prepare_cached(
             "SELECT CASE WHEN source_id = ?1 THEN target_id ELSE source_id END FROM relationships
-             WHERE (source_id = ?1 OR target_id = ?1) AND type = 'similar_to' AND origin = 'inferred'",
+             WHERE (source_id = ?1 OR target_id = ?1) AND +type = 'similar_to' AND origin = 'inferred'",
         )?
         .query_map([o.id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut ranked: Vec<i64> = ranked.into_iter().map(|r| r.0).collect();
     for id in &known {
-        if !ranked.contains(id) {
-            ranked.push(*id);
+        if !best.contains(id) {
+            best.push(*id);
         }
     }
 
@@ -349,7 +399,7 @@ fn similar(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> {
         .query_map([&o.hash], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut kept = 0;
-    for id in ranked {
+    for id in best {
         // An exact copy is a stronger statement than being similar.
         if copies.contains(&id) {
             continue;
@@ -358,7 +408,7 @@ fn similar(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> {
             continue;
         }
         let (a, b) = (o.id.min(id), o.id.max(id));
-        let other = weighted(c, id, n)?;
+        let other = corpus.terms(c, id)?;
         let mut hit = false;
 
         let mut dot = 0.0;
@@ -406,24 +456,24 @@ fn similar(c: &Connection, o: &Obj, w: &Weights, f: &mut Found) -> Result<()> {
 }
 
 /// Terms of an object with TF-IDF weight and document frequency, strongest first.
-fn weighted(c: &Connection, id: i64, n: i64) -> Result<Vec<(String, f64, i64)>> {
-    let mut v = c
-        .prepare_cached(
-            "SELECT t.term, t.count, (SELECT count(*) FROM (SELECT 1 FROM object_terms x WHERE x.term = t.term LIMIT 1000))
-             FROM object_terms t WHERE t.object_id = ?1",
-        )?
-        .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
-        .map(|r| r.map(|(t, tf, df)| (t, (1.0 + (tf as f64).ln()) * ((n as f64 + 1.0) / df.max(1) as f64).ln().max(0.01), df)))
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+fn weighted(c: &Connection, id: i64, corpus: &mut Corpus) -> Result<Vec<Term>> {
+    let mut st = c.prepare_cached("SELECT term, count FROM object_terms WHERE object_id = ?1")?;
+    let mut rows = st.query([id])?;
+    let mut v = Vec::new();
+    while let Some(r) = rows.next()? {
+        let (term, count): (String, i64) = (r.get(0)?, r.get(1)?);
+        let df = corpus.of(c, &term)?;
+        let idf = ((corpus.files as f64 + 1.0) / df.max(1) as f64).ln().max(0.01);
+        v.push((term, (1.0 + (count as f64).ln()) * idf, df));
+    }
     v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(v)
 }
 
 /// The terms that best tell an object apart from the rest.
 pub fn keywords(c: &Connection, id: i64, limit: usize) -> Result<Vec<(String, i64)>> {
-    let n = c.query_row("SELECT count(*) FROM objects WHERE kind = 'file' AND deleted_at IS NULL", [], |r| r.get(0))?;
     let mut st = c.prepare_cached("SELECT count FROM object_terms WHERE object_id = ?1 AND term = ?2")?;
-    weighted(c, id, n)?
+    weighted(c, id, &mut Corpus::load(c)?)?
         .into_iter()
         .filter(|t| !t.0.contains(':'))
         .take(limit)
@@ -491,6 +541,25 @@ fn store(c: &Connection, id: i64, found: Found) -> Result<()> {
                  RETURNING id",
             )?
             .query_row(params![s, t, kind, confidence, method, now_ms()], |r| r.get(0))?;
+        // Each pair is worked out from both sides, usually with the same result.
+        let same = {
+            let mut st = c.prepare_cached(
+                "SELECT strategy, detail, weight FROM relationship_evidence WHERE relationship_id = ?1 ORDER BY id",
+            )?;
+            let mut rows = st.query([rid])?;
+            let mut left = ev.iter();
+            let mut same = true;
+            while let Some(r) = rows.next()? {
+                let (strategy, detail, weight): (String, String, f64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                same &= left
+                    .next()
+                    .is_some_and(|e| e.strategy == strategy && e.detail == detail && (e.weight - weight).abs() < 1e-9);
+            }
+            same && left.next().is_none()
+        };
+        if same {
+            continue;
+        }
         c.prepare_cached("DELETE FROM relationship_evidence WHERE relationship_id = ?1")?.execute([rid])?;
         for e in ev {
             c.prepare_cached(
