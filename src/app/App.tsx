@@ -1,186 +1,178 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { bytes, count, when } from "../lib/format";
-import { api, type MatterObject, type Root, type Status } from "../lib/ipc";
+import { PanelLeft, PanelRight, Search as SearchIcon, X } from "lucide-react";
+import { useEffect, useState, type ComponentType } from "react";
+import { Collections } from "../features/Collections";
+import { Explore } from "../features/Explore";
+import { Indexing, STATE } from "../features/Indexing";
+import { Overview } from "../features/Overview";
+import { Search } from "../features/Search";
+import { Settings } from "../features/Settings";
+import { Spaces, spaceIcon } from "../features/Spaces";
+import { Timeline } from "../features/Timeline";
+import { Inspector } from "../inspector/Inspector";
+import { count, plural } from "../lib/format";
+import { api } from "../lib/ipc";
+import { Pulse } from "../micrographics";
+import { Confirm, IconButton } from "../ui";
+import { Boundary } from "../ui/Boundary";
+import { DRAG_TYPE, shorten } from "../ui/ObjectList";
+import { Palette } from "./Palette";
+import { SECTIONS } from "./sections";
+import { StoreProvider, useData, useStore, type Section } from "./store";
 
-const PAGE = 100;
+const VIEWS: Record<Section, ComponentType> = { overview: Overview, explore: Explore, spaces: Spaces, collections: Collections, timeline: Timeline, search: Search, indexing: Indexing, settings: Settings };
 
-interface Question {
-  title: string;
-  body: string;
-  action: string;
-  run: () => Promise<unknown>;
+export const App = () => (
+  <StoreProvider>
+    <Shell />
+  </StoreProvider>
+);
+
+function saved<T>(key: string, fallback: T): T {
+  try {
+    return (JSON.parse(localStorage.getItem(key) ?? "null") as T | null) ?? fallback;
+  } catch {
+    return fallback;
+  }
 }
 
-export function App() {
-  const [text, setText] = useState("");
-  const [items, setItems] = useState<MatterObject[]>([]);
-  const [total, setTotal] = useState(0);
-  const [limit, setLimit] = useState(PAGE);
-  const [roots, setRoots] = useState<Root[]>();
-  const [status, setStatus] = useState<Status>();
-  const [selected, setSelected] = useState<MatterObject>();
-  const [error, setError] = useState<string>();
-  const [question, setQuestion] = useState<Question>();
-  const [version, setVersion] = useState(0);
+function useSaved<T>(key: string, fallback: T): [T, (v: T) => void] {
+  const [v, set] = useState(() => saved(key, fallback));
+  return [v, (x) => (localStorage.setItem(key, JSON.stringify(x)), set(x))];
+}
 
-  const run = useCallback((p: Promise<unknown>) => {
-    setError(undefined);
-    p.catch((e: unknown) => setError(String(e)));
-  }, []);
+function Shell() {
+  const s = useStore();
+  const { view, go, env, panel, question, answer, message, dismiss, run, reloadEnv, refresh } = s;
+  const [palette, setPalette] = useState(false);
+  const [names, setNames] = useSaved("nav-names", true);
+  const [inspector, setInspector] = useSaved("inspector", true);
+  const [width, setWidth] = useSaved("inspector-width", 340);
+  const Current = VIEWS[view.section];
 
   useEffect(() => {
-    const subs = [api.onStatus(setStatus), api.onChanged(() => setVersion((v) => v + 1))];
-    run(api.status().then(setStatus));
-    return () => subs.forEach((s) => void s.then((off) => off()));
-  }, [run]);
-
-  useEffect(() => run(api.roots().then(setRoots)), [version, run]);
-
-  // Debounced; a slow reply to an older query never replaces a newer one.
-  useEffect(() => {
-    let live = true;
-    const t = setTimeout(() => {
-      run(
-        api.list({ text, limit }).then((p) => {
-          if (!live) return;
-          setItems(p.items);
-          setTotal(p.total);
-        }),
-      );
-    }, 120);
-    return () => {
-      live = false;
-      clearTimeout(t);
+    const key = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.altKey) return;
+      const n = Number(e.key);
+      if (e.key.toLowerCase() === "k") setPalette(true);
+      else if (e.key.toLowerCase() === "b") setNames(!names);
+      else if (e.key.toLowerCase() === "i") setInspector(!inspector);
+      else if (n >= 1 && n <= SECTIONS.length) go({ section: SECTIONS[n - 1]!.id });
+      else return;
+      e.preventDefault();
     };
-  }, [text, limit, version, run]);
+    addEventListener("keydown", key);
+    return () => removeEventListener("keydown", key);
+  });
 
-  const selectedId = selected?.id;
-  useEffect(() => {
-    if (selectedId === undefined) return;
-    let live = true;
-    api.get(selectedId).then(
-      (o) => live && setSelected(o),
-      () => live && setSelected(undefined),
-    );
-    return () => {
-      live = false;
-    };
-  }, [selectedId, version]);
-
-  const open = (o: MatterObject) =>
-    run(
-      api.open(o.id).then((r) => {
-        if (r === "needsConfirmation")
-          setQuestion({
-            title: `Run ${o.name}?`,
-            body: "Windows runs this type of file as a program. Continue only if you trust it.",
-            action: "Run file",
-            run: () => api.open(o.id, true),
-          });
-      }),
-    );
-
+  const aside = inspector || !!panel;
   return (
-    <div className="shell">
-      <header className="bar">
-        <strong>Matter</strong>
-        <input aria-label="Search files" placeholder="Search by name" value={text} onChange={(e) => { setText(e.target.value); setLimit(PAGE); }} />
-        <button onClick={() => run(api.addRoot())}>Add folder</button>
-        <button onClick={() => run(api.setPaused(status?.state !== "paused").then(api.status).then(setStatus))}>
-          {status?.state === "paused" ? "Resume" : "Pause"}
-        </button>
+    <div className="shell" data-names={names} style={{ gridTemplateColumns: `${names ? 176 : 52}px minmax(0,1fr) ${aside ? `${width}px` : "0"}` }}>
+      <header className="top">
+        <b className="brand">Matter</b>
+        <button className="top-search" onClick={() => setPalette(true)}><SearchIcon size={14} /><span>Search files, contents, tags</span><kbd>Ctrl K</kbd></button>
+        {env?.sample && (
+          <div className="sample" role="status">Sample environment <button onClick={() => run(api.useSample(false).then(reloadEnv).then(() => (s.select(undefined), go({ section: "overview" }), refresh())))}>Leave</button></div>
+        )}
+        <span className="grow" />
+        <IconButton label="Section names (Ctrl+B)" pressed={names} onClick={() => setNames(!names)}><PanelLeft size={16} /></IconButton>
+        <IconButton label="Inspector (Ctrl+I)" pressed={inspector} onClick={() => setInspector(!inspector)}><PanelRight size={16} /></IconButton>
       </header>
-      <aside className="pane" aria-label="Folders">
-        <h2>Folders</h2>
-        {roots?.map((r) => (
-          <div className="root" key={r.id}>
-            <span className="mono">{r.path}</span>
-            <br />
-            {r.available ? `${count(r.files)} files, ${bytes(r.bytes)}` : "Not available"}
-            <div>
-              <button onClick={() => run(api.rescan(r.id))}>Rescan</button>
-              <button
-                onClick={() =>
-                  setQuestion({
-                    title: "Stop indexing this folder?",
-                    body: `Matter forgets what it knows about ${r.path}, including tags and connections. Your files stay where they are.`,
-                    action: "Remove folder",
-                    run: () => api.removeRoot(r.id),
-                  })
-                }
-              >
-                Remove
-              </button>
-            </div>
-          </div>
-        ))}
-      </aside>
-      <main className="rows" role="listbox" aria-label="Files">
-        {items.map((o) => (
-          <button className="row" role="option" key={o.id} aria-selected={o.id === selected?.id} onClick={() => setSelected(o)} onDoubleClick={() => open(o)}>
-            <span>{o.name}</span>
-            <span>{o.category}</span>
-            <span className="mono">{bytes(o.size)}</span>
-            <span className="mono">{when(o.modifiedAt)}</span>
+      <nav className="rail" aria-label="Sections">
+        {SECTIONS.map(({ id, name, icon: I }, i) => (
+          <button key={id} aria-current={view.section === id ? "page" : undefined} aria-label={name} title={`${name} (Ctrl+${i + 1})`} onClick={() => go({ section: id })}>
+            <I size={18} strokeWidth={1.6} />{names && <span>{name}</span>}
+            {id === "indexing" && !!s.status?.failed && <em>{count(s.status.failed)}</em>}
           </button>
         ))}
-        {items.length < total && limit < 500 && <button onClick={() => setLimit(limit + PAGE)}>Show more</button>}
-        {roots?.length === 0 && <p className="empty">Add a folder to begin. Matter reads it and never changes your files.</p>}
-        {!!roots?.length && items.length === 0 && <p className="empty">{text ? `Nothing named "${text}".` : "No files here yet."}</p>}
-      </main>
-      <aside className="pane" aria-label="Inspector">
-        {selected && (
-          <>
-            <h2>{selected.name}</h2>
-            <dl>
-              <dt>Type</dt><dd>{selected.mime ?? "Unknown"}</dd>
-              <dt>Location</dt><dd className="mono">{selected.path}</dd>
-              <dt>Size</dt><dd>{bytes(selected.size)}</dd>
-              <dt>Created</dt><dd>{when(selected.createdAt)}</dd>
-              <dt>Modified</dt><dd>{when(selected.modifiedAt)}</dd>
-              <dt>Indexed</dt><dd>{when(selected.indexedAt)}</dd>
-              <dt>BLAKE3</dt><dd className="mono">{selected.hash ?? "Not computed"}</dd>
-            </dl>
-            <button onClick={() => open(selected)}>Open</button>{" "}
-            <button onClick={() => run(api.reveal(selected.id))}>Show in Explorer</button>
-          </>
-        )}
-      </aside>
-      <footer className="foot" role="status">
-        <span>{status?.state}</span>
-        <span>{count(total)} files</span>
-        {!!status?.queued && <span>{count(status.queued)} waiting</span>}
-        {!!status?.failed && <span className="error">{count(status.failed)} failed</span>}
-        {status?.current && <span className="mono">{status.current}</span>}
-        {error && <span className="error" role="alert">{error}</span>}
-      </footer>
-      {question && (
-        <Confirm
-          title={question.title}
-          action={question.action}
-          onClose={(yes) => {
-            if (yes) run(question.run());
-            setQuestion(undefined);
-          }}
-        >
-          {question.body}
-        </Confirm>
+      </nav>
+      <main className="work" key={env?.sample ? "sample" : "own"}><Boundary key={view.section}><Current /></Boundary></main>
+      {aside && (
+        <aside className="side" aria-label="Inspector">
+          <Resizer width={width} onChange={setWidth} />
+          <div className="side-scroll"><Boundary key={panel ? "panel" : s.selected}>{panel ?? <Inspector />}</Boundary></div>
+        </aside>
       )}
+      <StatusBar />
+      <DropDock />
+      {message && (
+        <div className="toast" role={message.error ? "alert" : "status"} data-error={message.error}>
+          <span>{message.text}</span><IconButton label="Dismiss" onClick={dismiss}><X size={14} /></IconButton>
+        </div>
+      )}
+      {question && <Confirm title={question.title} body={question.body} action={question.action} onAnswer={answer} />}
+      {palette && <Palette onClose={() => setPalette(false)} />}
     </div>
   );
 }
 
-function Confirm({ title, action, onClose, children }: { title: string; action: string; onClose: (yes: boolean) => void; children: ReactNode }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => ref.current?.showModal(), []);
+function Resizer({ width, onChange }: { width: number; onChange: (w: number) => void }) {
+  const clamp = (w: number) => Math.round(Math.max(280, Math.min(620, w)));
   return (
-    <dialog ref={ref} aria-label={title} onCancel={() => onClose(false)}>
-      <strong>{title}</strong>
-      <p>{children}</p>
-      <menu>
-        <button onClick={() => onClose(false)}>Cancel</button>
-        <button onClick={() => onClose(true)}>{action}</button>
-      </menu>
-    </dialog>
+    <div
+      className="resizer"
+      role="separator"
+      aria-label="Inspector width"
+      aria-orientation="vertical"
+      aria-valuenow={width}
+      aria-valuemin={280}
+      aria-valuemax={620}
+      tabIndex={0}
+      onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+      onPointerMove={(e) => e.buttons === 1 && onChange(clamp(innerWidth - e.clientX))}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowLeft") onChange(clamp(width + 20));
+        if (e.key === "ArrowRight") onChange(clamp(width - 20));
+      }}
+    />
+  );
+}
+
+function StatusBar() {
+  const { status, go } = useStore();
+  const { data } = useData(api.roots, []);
+  if (!status) return <footer className="foot" />;
+  const files = data?.reduce((s, r) => s + r.files, 0) ?? 0;
+  const left = status.queued + status.unconnected;
+  return (
+    <footer className="foot">
+      <button onClick={() => go({ section: "indexing" })}><Pulse state={status.state} /> {STATE[status.state]}</button>
+      <span>{plural(files, "file")}</span>
+      {left > 0 && <span>{count(left)} left</span>}
+      {status.failed > 0 && <button className="bad" onClick={() => go({ section: "indexing" })}>{plural(status.failed, "problem")}</button>}
+      <span className="grow" />
+      {status.current && <span className="mono">{shorten(status.current, 80)}</span>}
+    </footer>
+  );
+}
+
+/** Appears while files are being dragged, offering every place that can take them. */
+function DropDock() {
+  const { dragging, setDragging, run } = useStore();
+  return dragging ? <Dock count={dragging.length} onDone={() => setDragging(undefined)} run={run} /> : null;
+}
+
+function Dock({ count: n, onDone, run }: { count: number; onDone: () => void; run: (p: Promise<unknown>, done?: string) => void }) {
+  const { data: spaces } = useData(api.spaces, []);
+  const { data: collections } = useData(() => api.collections(), []);
+  const [over, setOver] = useState<string>();
+  const target = (key: string, name: string, add: (ids: number[]) => Promise<void>) => ({
+    "data-over": over === key,
+    onDragOver: (e: React.DragEvent) => (e.preventDefault(), setOver(key)),
+    onDragLeave: () => setOver(undefined),
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      const ids = JSON.parse(e.dataTransfer.getData(DRAG_TYPE) || "[]") as number[];
+      onDone();
+      if (ids.length) run(add(ids), `Added to ${name}`);
+    },
+  });
+  const manual = collections?.filter((k) => k.kind === "manual") ?? [];
+  return (
+    <div className="dock" aria-label="Drop files here">
+      <span>Add {plural(n, "file")} to</span>
+      {spaces?.map((s) => <div key={s.id} style={{ color: s.color }} {...target(`s${s.id}`, s.name, (ids) => api.addToSpace(s.id, ids))}>{spaceIcon(s.icon, 16)} {s.name}</div>)}
+      {manual.map((k) => <div key={`k${k.id}`} {...target(`k${k.id}`, k.name, (ids) => api.addToCollection(k.id, ids))}>{k.name}</div>)}
+      {!spaces?.length && !manual.length && <span className="muted">Create a space first, then drag files here.</span>}
+    </div>
   );
 }

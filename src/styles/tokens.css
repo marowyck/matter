@@ -1,16 +1,44 @@
+/* Terrain: near-black green, one mint accent, muted colours for kinds of files. */
 :root {
   color-scheme: dark;
-  --bg: #101114;
-  --bg-2: #17191e;
-  --raised: #1d2027;
-  --line: #2a2e36;
-  --text: #eceef2;
-  --text-2: #9298a5;
-  --text-3: #7a8190;
-  --accent: #a8b5c8;
-  --accent-2: #83b9a8;
-  --warn: #d8ae72;
-  --error: #d98282;
+  --bg: #0c1110;
+  --bg-2: #101615;
+  --raised: #18211f;
+  --line: #22302c;
+  --line-2: #33453f;
+  --text: #e8efec;
+  --text-2: #9dada8;
+  --text-3: #74867f;
+  --accent: #6fe0b0;
+  --accent-dim: #3b7c64;
+  --warn: #e0b56c;
+  --error: #ef9a8d;
+
+  --c-document: #dfe8e4;
+  --c-code: #d9c67a;
+  --c-data: #b5a3e0;
+  --c-image: #e09a86;
+  --c-spreadsheet: #8cc7e8;
+  --c-presentation: #6fa8dc;
+  --c-archive: #a3907a;
+  --c-audio: #e58fb5;
+  --c-video: #c77fd1;
+  --c-other: #7d8f88;
+  --c-directory: #9dada8;
+  --c-repository: #6fe0b0;
+  --c-project: #9ed67c;
+
+  --t-belongs-to: #74867f;
+  --t-references: #8cc7e8;
+  --t-similar-to: #c9d6d1;
+  --t-duplicate-of: #6fe0b0;
+  --t-derived-from: #d9c67a;
+  --t-contains: #74867f;
+  --t-created-with: #e09a86;
+  --t-modified-near: #b5a3e0;
+  --t-related-to: #e58fb5;
+
   --sans: "Inter Variable", "Segoe UI", sans-serif;
   --mono: "JetBrains Mono Variable", Consolas, monospace;
+  --radius: 4px;
 }
