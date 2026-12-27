@@ -1,7 +1,7 @@
 // Opens the sample environment and captures every section.
 import { Desktop } from "./app.mjs";
 
-const d = new Desktop(9341);
+const d = new Desktop(9341, process.argv[2] ? { exe: process.argv[2] } : {});
 try {
   const p = await d.launch();
   await d.shot("00-first-launch");
@@ -53,6 +53,15 @@ try {
   await d.go("Settings");
   await p.waitForTimeout(500);
   await d.shot("12-settings");
+  // The smallest window the application allows.
+  await p.setViewportSize({ width: 960, height: 600 });
+  for (const s of ["Overview", "Explore", "Spaces", "Collections", "Timeline", "Search", "Indexing", "Settings"]) {
+    await d.go(s);
+    await p.waitForTimeout(700);
+    await d.shot(`small-${s.toLowerCase()}`);
+    const wide = await p.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+    if (wide) throw new Error(`${s} does not fit a small window`);
+  }
 } catch (e) {
   await d.shot("failure").catch(() => {});
   throw e;
