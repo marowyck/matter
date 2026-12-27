@@ -62,10 +62,12 @@ function PlaceMap({ places }: { places: Place[] }) {
     return () => o.disconnect();
   }, []);
   // Square root, so one huge project does not hide the others; the exact count is written on each.
-  const tiles = useMemo(() => treemap(places.map((p) => ({ id: p.id, value: Math.sqrt(p.files) })), size.w, size.h), [places, size]);
+  // Fewer places when there is little room, so names stay readable.
+  const shown = places.slice(0, Math.max(4, Math.floor((size.w * size.h) / 27_000)));
+  const tiles = useMemo(() => treemap(shown.map((p) => ({ id: p.id, value: Math.sqrt(p.files) })), size.w, size.h), [places, size]);
   return (
     <div className="places" ref={ref}>
-      {places.map((p) => {
+      {shown.map((p) => {
         const t = tiles.get(p.id);
         if (!t) return null;
         const [x, y, w, h] = t;

@@ -47,6 +47,13 @@ function Shell() {
   const [names, setNames] = useSaved("nav-names", true);
   const [inspector, setInspector] = useSaved("inspector", true);
   const [width, setWidth] = useSaved("inspector-width", 340);
+  const [narrow, setNarrow] = useState(() => innerWidth < 1100);
+  useEffect(() => {
+    const f = () => setNarrow(innerWidth < 1100);
+    addEventListener("resize", f);
+    return () => removeEventListener("resize", f);
+  }, []);
+  const labels = names && !narrow;
   const Current = VIEWS[view.section];
 
   useEffect(() => {
@@ -66,7 +73,7 @@ function Shell() {
 
   const aside = inspector || !!panel;
   return (
-    <div className="shell" data-names={names} style={{ gridTemplateColumns: `${names ? 176 : 52}px minmax(0,1fr) ${aside ? `${width}px` : "0"}` }}>
+    <div className="shell" style={{ gridTemplateColumns: `${labels ? 176 : 52}px minmax(0,1fr) ${aside ? `${narrow ? 290 : width}px` : "0"}` }}>
       <header className="top">
         <b className="brand">Matter</b>
         <button className="top-search" onClick={() => setPalette(true)}><SearchIcon size={14} /><span>Search files, contents, tags</span><kbd>Ctrl K</kbd></button>
@@ -74,13 +81,13 @@ function Shell() {
           <div className="sample" role="status">Sample environment <button onClick={() => run(api.useSample(false).then(reloadEnv).then(() => (s.select(undefined), go({ section: "overview" }), refresh())))}>Leave</button></div>
         )}
         <span className="grow" />
-        <IconButton label="Section names (Ctrl+B)" pressed={names} onClick={() => setNames(!names)}><PanelLeft size={16} /></IconButton>
+        <IconButton label="Section names (Ctrl+B)" pressed={labels} disabled={narrow} onClick={() => setNames(!names)}><PanelLeft size={16} /></IconButton>
         <IconButton label="Inspector (Ctrl+I)" pressed={inspector} onClick={() => setInspector(!inspector)}><PanelRight size={16} /></IconButton>
       </header>
       <nav className="rail" aria-label="Sections">
         {SECTIONS.map(({ id, name, icon: I }, i) => (
           <button key={id} aria-current={view.section === id ? "page" : undefined} aria-label={name} title={`${name} (Ctrl+${i + 1})`} onClick={() => go({ section: id })}>
-            <I size={18} strokeWidth={1.6} />{names && <span>{name}</span>}
+            <I size={18} strokeWidth={1.6} />{labels && <span>{name}</span>}
             {id === "indexing" && !!s.status?.failed && <em>{count(s.status.failed)}</em>}
           </button>
         ))}
