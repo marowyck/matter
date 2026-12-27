@@ -1,53 +1,51 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod state;
 
-use matter_core::{Engine, EngineEvent};
+use matter_core::{backup, extract};
+use state::Session;
 use std::path::PathBuf;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 fn main() {
-    tauri::Builder::default()
-        // Two processes writing to the same index would fight over the same folders.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+    // The same program doubles as the isolated process that reads documents.
+    if std::env::args().nth(1).as_deref() == Some(extract::WORKER_ARG) {
+        return extract::worker_main();
+    }
+    let own_dir = std::env::var_os("MATTER_DATA_DIR").map(PathBuf::from);
+    let mut builder = tauri::Builder::default();
+    if own_dir.is_none() {
+        // Two processes writing to the same index would fight over it.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
                 let _ = w.set_focus();
             }
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
-            let dir = match std::env::var_os("MATTER_DATA_DIR") {
-                Some(d) => PathBuf::from(d),
+        .setup(move |app| {
+            let dir = match own_dir {
+                Some(d) => d,
                 None => app.path().app_local_data_dir()?,
             };
+            app.manage(Session::start(app.handle().clone(), dir)?);
             let handle = app.handle().clone();
-            let engine = Engine::open(&dir.join("matter.db"), move |ev| {
-                // The window may already be closing; there is nobody left to tell.
-                let _ = match ev {
-                    EngineEvent::Status(s) => handle.emit("engine:status", s),
-                    EngineEvent::Changed => handle.emit("engine:changed", ()),
+            std::thread::spawn(move || {
+                let daily = |e: &matter_core::Engine| match backup::due(e.db().path()) {
+                    true => backup::create(e.db()).map(drop),
+                    false => Ok(()),
                 };
-            })?;
-            app.manage(engine);
+                if let Err(e) = handle.state::<Session>().with(daily) {
+                    eprintln!("matter: daily backup: {e}");
+                }
+            });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::status,
-            commands::list_objects,
-            commands::get_object,
-            commands::categories,
-            commands::list_roots,
-            commands::add_root,
-            commands::remove_root,
-            commands::rescan,
-            commands::set_paused,
-            commands::failures,
-            commands::retry_failures,
-            commands::open_object,
-            commands::reveal_object,
-        ])
+        .invoke_handler(commands::handler())
         .run(tauri::generate_context!())
         .expect("Matter could not start");
 }
