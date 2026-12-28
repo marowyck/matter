@@ -1,5 +1,5 @@
 // Starts the real desktop application with its own data folder and connects to its window.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,6 +8,19 @@ import { chromium } from "playwright-core";
 
 export const out = path.resolve("e2e/.out");
 fs.mkdirSync(out, { recursive: true });
+
+/** What a person would see on a machine that nobody is looking at. */
+function describeDesktop() {
+  const script = `
+    Get-CimInstance Win32_Process | Where-Object Name -match 'matter|webview2' | Select-Object ProcessId, ParentProcessId, CommandLine | Format-List | Out-String -Width 400
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $i.Save('${path.join(out, "desktop.png")}')`;
+  const r = spawnSync("powershell", ["-NoProfile", "-Command", script], { encoding: "utf8" });
+  console.log(r.stdout, r.stderr);
+}
 
 export class Desktop {
   constructor(port, { exe = "target/debug/matter.exe", files } = {}) {
@@ -30,6 +43,7 @@ export class Desktop {
         ...process.env,
         MATTER_DATA_DIR: path.join(this.base, "data"),
         MATTER_TEST_PICK: this.files,
+        MATTER_TEST_PORT: String(this.port),
         WEBVIEW2_USER_DATA_FOLDER: path.join(this.base, "webview"),
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${this.port}`,
       },
@@ -40,7 +54,10 @@ export class Desktop {
     let last;
     for (;;) {
       if (this.app.exitCode !== null) throw new Error(`Matter closed at start with code ${this.app.exitCode}`);
-      if (Date.now() > deadline) throw new Error(`The window did not answer: ${last ?? "no page"}`);
+      if (Date.now() > deadline) {
+        if (process.env.CI) describeDesktop();
+        throw new Error(`The window did not answer: ${last ?? "no page"}`);
+      }
       try {
         this.browser = await chromium.connectOverCDP(`http://127.0.0.1:${this.port}`);
         const page = this.browser.contexts()[0]?.pages()[0];
