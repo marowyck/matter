@@ -6,9 +6,13 @@
 
 **See how your files are connected, and why.**
 
-A desktop program for Windows. It reads the folders you choose and draws a map of what links to what.
+A local-first desktop program for Windows. It reads the folders you choose and maps what links to what.
 
-[Install](#install) · [Search](#search) · [How it connects files](#how-it-connects-files) · [Privacy](#privacy) · [Build](#build)
+<a href="https://github.com/marowyck/matter/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/marowyck/matter/actions/workflows/ci.yml/badge.svg?branch=main"></a> <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-2f8f6b?style=flat-square&labelColor=26332f"> <img alt="Windows 10 and 11" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2f8f6b?style=flat-square&labelColor=26332f"> <a href="LICENSE"><img alt="License Apache 2.0" src="https://img.shields.io/badge/license-Apache--2.0-2f8f6b?style=flat-square&labelColor=26332f"></a>
+
+<img alt="Works offline" src="https://img.shields.io/badge/network-none-2f8f6b?style=flat-square&labelColor=26332f"> <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-2f8f6b?style=flat-square&labelColor=26332f"> <img alt="No AI" src="https://img.shields.io/badge/AI-none-2f8f6b?style=flat-square&labelColor=26332f"> <img alt="Files are only read" src="https://img.shields.io/badge/your%20files-read--only-2f8f6b?style=flat-square&labelColor=26332f">
+
+[Features](#features) · [Install](#install) · [Search](#search) · [How it works](#how-it-connects-files) · [Privacy](#privacy) · [Performance](#performance) · [Build](#build)
 
 </div>
 
@@ -20,9 +24,9 @@ The note selected above has an exact copy in another folder, is linked from a RE
 - **Everything stays on your computer.** No account, no cloud, no telemetry.
 - **No AI.** Connections come from fixed rules, and you can read the evidence for each one.
 
-## What you can do
+## Features
 
-| | |
+| Feature | What it does |
 |---|---|
 | **Explore** | Walk the map. Well connected areas rise like terrain. Expand a file, focus on it, filter by type or strength, or switch to a hierarchy or radial layout. |
 | **Correct** | Confirm a connection, reject it, change its type or add your own. A rejected connection does not come back. |
@@ -76,7 +80,7 @@ Combine words and filters. Everything you type must match.
 
 <br>
 
-| Keys | |
+| Keys | Action |
 |---|---|
 | `Ctrl+K` | Search |
 | `Ctrl+1` to `Ctrl+8` | Go to a section |
@@ -126,11 +130,11 @@ Several pieces of evidence make a connection stronger. Being modified together o
 
 The index and its backups are in `%LOCALAPPDATA%\dev.marowyck.matter`. They hold the text of your files and are not encrypted.
 
-## Measured
+## Performance
 
 One machine: Windows 10, 6 threads, NVMe disk, 16 GB of memory. `crates/matter-core/examples/scale.rs` generated the files and measured the engine at full speed.
 
-| 50,200 small generated files (63 MB of text) | |
+| 50,200 small generated files (63 MB of text) | Result |
 |---|---|
 | Scan, read and connect, first time | 4 min 46 s |
 | Connections found | 345,708 |
@@ -179,7 +183,11 @@ The last one drives the real program: it indexes a temporary folder, follows cha
 
 </details>
 
-Built with Tauri 2, Rust, SQLite, React and TypeScript. The [architecture](docs/architecture.md) explains how the parts fit, and the [plugin notes](docs/plugins.md) describe an idea that is not built yet.
+## Built with
+
+<img alt="Tauri 2" src="https://img.shields.io/badge/Tauri%202-24C8DB?style=flat-square&labelColor=26332f&logo=tauri&logoColor=white"> <img alt="Rust" src="https://img.shields.io/badge/Rust-B7410E?style=flat-square&labelColor=26332f&logo=rust&logoColor=white"> <img alt="React 19" src="https://img.shields.io/badge/React%2019-087EA4?style=flat-square&labelColor=26332f&logo=react&logoColor=white"> <img alt="TypeScript 6" src="https://img.shields.io/badge/TypeScript%206-3178C6?style=flat-square&labelColor=26332f&logo=typescript&logoColor=white"> <img alt="SQLite" src="https://img.shields.io/badge/SQLite-003B57?style=flat-square&labelColor=26332f&logo=sqlite&logoColor=white"> <img alt="Vite 8" src="https://img.shields.io/badge/Vite%208-646CFF?style=flat-square&labelColor=26332f&logo=vite&logoColor=white">
+
+The [architecture](docs/architecture.md) explains how the parts fit, and the [plugin notes](docs/plugins.md) describe an idea that is not built yet.
 
 ## License
 
